@@ -1,5 +1,6 @@
 import { die, durationToMs, JOB_EXIT_CODES, parseCliArgs, printHelp } from './cli-args.mjs';
 import { cmdConfig, cmdDoctor, cmdInstall } from './commands/admin.mjs';
+import { cmdBoard } from './commands/board.mjs';
 import { cmdAsk, cmdContinue, cmdRestart, cmdSend } from './commands/dispatch.mjs';
 import { cmdCancel, cmdObserve, cmdResult, cmdStatus, cmdWait } from './commands/lifecycle.mjs';
 import { repoRoot, workspaceStateDir } from './job-store.mjs';
@@ -18,6 +19,7 @@ const SUBCOMMAND_HANDLERS = {
   cancel: cmdCancel,
   restart: cmdRestart,
   status: cmdStatus,
+  board: cmdBoard,
   config: cmdConfig,
   doctor: cmdDoctor,
   install: cmdInstall,

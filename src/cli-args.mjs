@@ -56,6 +56,8 @@ const VALUE_FLAGS = new Set([
   '--prompt-file',
   '--host',
   '--config',
+  '--filter',
+  '--interval',
 ]);
 
 const BOOL_FLAGS = new Set([
@@ -76,6 +78,7 @@ const BOOL_FLAGS = new Set([
   '--check',
   '--ping',
   '--offline',
+  '--once',
   '--help',
   '-h',
   '--version',
@@ -232,6 +235,7 @@ export function printHelp() {
     '  cospan cancel <job-id>',
     '  cospan restart <job-id> [--timeout <dur>]',
     '  cospan status [<job-id>]',
+    '  cospan board [<workspace>] [--filter <all|running|target>] [--interval <dur>] [--once]',
     '  cospan config [--init [--global | --workspace | --trajectory] [--force]]',
     '    [--config <path>] [--json]',
     '  cospan doctor [--check] [--ping] [--offline] [--json]',
