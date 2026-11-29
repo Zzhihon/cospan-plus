@@ -3,14 +3,20 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { computePorcelainDelta, gitBranch, gitPorcelain, wrapPrompt } from './envelope.mjs';
 import { getDriver } from './drivers/index.mjs';
+import {
+  pickFirstRunnableChannel,
+  resolveTargetChannels,
+  shortFailureSummary,
+  shouldFallbackOnFailure,
+} from './fallback.mjs';
 import { COSPAN_BIN_PATH } from './installer-templates.mjs';
 import { processIdentity, runStreaming } from './stream-worker.mjs';
 import {
   buildSpawnCommand,
+  isExecutableFile,
   loadEffectiveConfig,
   resolveEffectivePermissions,
   resolveJobModelAndEffort,
-  resolveTargetBinary,
 } from './targets.mjs';
 import { die, durationToMs, JOB_EXIT_CODES, setWorkerMode } from './cli-args.mjs';
 import { diagnosticPacket, isTimeoutReason, readObservation } from './job-diagnostics.mjs';
@@ -97,13 +103,14 @@ export function launchDetachedJob({
   cwd = process.cwd(),
 }) {
   const driver = getDriver(target);
-  const binary = resolveTargetBinary(driver.id);
-  if (!binary) {
+  const root = repoRoot(cwd);
+  const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
+  const channels = resolveTargetChannels(driver.id, config);
+  const firstChannel = pickFirstRunnableChannel(channels);
+  if (!firstChannel) {
     const hint = driver.installHint || '';
     die(`target CLI "${driver.id}" is not installed or not found on PATH.\n${hint}`);
   }
-  const root = repoRoot(cwd);
-  const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
   const effectivePermissions = permissions || resolveEffectivePermissions(config, driver.id);
   const resolvedCfg = resolveJobModelAndEffort({ driver, model, effort, config, prior });
   const id = makeJobId(driver.id);
@@ -119,12 +126,14 @@ export function launchDetachedJob({
     effort_inherit: driver.id !== 'agy' && resolvedCfg.effort === null,
     timeout,
     cwd,
+    ...(firstChannel.name ? { channel: firstChannel.name } : {}),
     ...resolveCallerAttribution(callerHost, callerSessionId),
   };
   const spec = {
     id,
     target: driver.id,
-    binary,
+    binary: firstChannel.binary,
+    channels,
     prompt,
     ...baseMeta,
     conversation_id: conversationId,
@@ -217,6 +226,7 @@ function finalizeCompletedWorkerJob({
   started,
   beforePorcelain,
   runResult,
+  channelMeta,
   root,
 }) {
   const delta = computePorcelainDelta(beforePorcelain, gitPorcelain(spec.cwd));
@@ -230,8 +240,11 @@ function finalizeCompletedWorkerJob({
   const effortTag = spec.effort ? ` effort=${spec.effort}` : '';
   const permTag = spec.permissions || 'unrestricted';
   const sessionTag = runResult.payload?.conversation_id || 'none';
+  const channelTag = channelMeta?.channel ? ` channel=${channelMeta.channel}` : '';
+  const fbTag = channelMeta?.fallback_used ? ` (fallback from ${channelMeta.fallback_from})` : '';
+  const modelVal = spec.model || 'default';
   process.stderr.write(
-    `[cospan] target=${driver.id} model=${spec.model || 'default'}${effortTag} ` +
+    `[cospan] target=${driver.id}${channelTag}${fbTag} model=${modelVal}${effortTag} ` +
       `permissions=${permTag} duration=${elapsed}s session=${sessionTag}\n`
   );
 
@@ -242,6 +255,7 @@ function finalizeCompletedWorkerJob({
       status: 'done',
       warnings: hasWarnings,
       native: runResult.native,
+      ...(channelMeta || {}),
       ...(runResult.payload?.usage ? { usage: runResult.payload.usage } : {}),
     },
     root
@@ -285,6 +299,97 @@ function publishWorkerStartup(jobId, root) {
     root
   );
   process.stderr.write(`[cospan] worker started ${jobId} pid=${process.pid}\n`);
+}
+
+function specChannels(spec) {
+  if (Array.isArray(spec.channels) && spec.channels.length > 0) return spec.channels;
+  return [{ name: spec.channel || null, binary: spec.binary, argsPrefix: [] }];
+}
+
+function buildChannelMeta(ch, fallbackFrom, fallbackReason) {
+  return {
+    ...(ch.name ? { channel: ch.name } : {}),
+    ...(fallbackFrom
+      ? { fallback_used: true, fallback_from: fallbackFrom, fallback_reason: fallbackReason }
+      : {}),
+  };
+}
+
+async function runChannelsWithFallback({
+  channels,
+  driver,
+  inv,
+  spec,
+  job,
+  beforePorcelain,
+  controller,
+  root,
+  rememberSession,
+}) {
+  let fallbackFrom = null;
+  let fallbackReason = null;
+
+  for (let i = 0; i < channels.length; i += 1) {
+    const ch = channels[i];
+    const hasNext = i < channels.length - 1;
+    const chLabel = ch.name || path.basename(ch.binary);
+    if (!isExecutableFile(ch.binary)) {
+      if (!hasNext) {
+        throw Object.assign(new Error(`target binary not found or not executable: ${ch.binary}`), {
+          reason: 'launch_error',
+        });
+      }
+      const nextLabel = channels[i + 1].name || path.basename(channels[i + 1].binary);
+      fallbackFrom ||= chLabel;
+      fallbackReason = `launch_error: binary not found (${ch.binary})`;
+      const note = `channel=${chLabel} unavailable (${ch.binary}); falling back to ${nextLabel}`;
+      process.stderr.write(`[cospan] ${note}\n`);
+      continue;
+    }
+
+    const channelMeta = buildChannelMeta(ch, fallbackFrom, fallbackReason);
+    if (Object.keys(channelMeta).length > 0) updateJob(job.id, channelMeta, root);
+
+    const fullArgs = [...(ch.argsPrefix || []), ...inv.args];
+    const spawnCmd = buildSpawnCommand(ch.binary, fullArgs);
+    const env = ch.env ? { ...process.env, ...ch.env } : process.env;
+    try {
+      const runResult = await runStreaming({
+        driver,
+        binary: spawnCmd.cmd,
+        args: spawnCmd.args,
+        windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
+        stdinText: inv.stdinText,
+        cwd: inv.cwd || spec.cwd,
+        env,
+        job,
+        budget: durationToMs(spec.timeout),
+        signal: controller.signal,
+        update: (fields) => updateJob(job.id, fields, root),
+        conversation: rememberSession,
+      });
+      return { runResult, channelMeta };
+    } catch (error) {
+      const decision = shouldFallbackOnFailure({
+        error,
+        beforePorcelain,
+        afterPorcelain: gitPorcelain(spec.cwd),
+        hadToolActivity: Boolean(error.hadToolActivity),
+        aborted: controller.signal.aborted,
+        hasNextChannel: hasNext,
+      });
+      if (!decision.fallback) throw error;
+      const nextLabel = channels[i + 1].name || path.basename(channels[i + 1].binary);
+      const summary = shortFailureSummary(error);
+      fallbackFrom ||= chLabel;
+      fallbackReason = `${decision.category}: ${summary}`;
+      const note = `channel=${chLabel} failed (${fallbackReason}); falling back to ${nextLabel}`;
+      process.stderr.write(`[cospan] ${note}\n`);
+    }
+  }
+  throw Object.assign(new Error(`no runnable channel available for target "${driver.id}"`), {
+    reason: 'launch_error',
+  });
 }
 
 export async function cmdWorker(jobId) {
@@ -332,21 +437,17 @@ export async function cmdWorker(jobId) {
       permissions: spec.permissions || 'unrestricted',
       conversationId: spec.conversation_id,
     });
-    const spawnCmd = buildSpawnCommand(spec.binary, inv.args);
     const rememberSession = (convId) => rememberWorkerSession(jobId, driver.id, convId, root);
-
-    const runResult = await runStreaming({
+    const { runResult, channelMeta } = await runChannelsWithFallback({
+      channels: specChannels(spec),
       driver,
-      binary: spawnCmd.cmd,
-      args: spawnCmd.args,
-      windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
-      stdinText: inv.stdinText,
-      cwd: inv.cwd || spec.cwd,
+      inv,
+      spec,
       job,
-      budget: durationToMs(spec.timeout),
-      signal: controller.signal,
-      update: (fields) => updateJob(jobId, fields, root),
-      conversation: rememberSession,
+      beforePorcelain,
+      controller,
+      root,
+      rememberSession,
     });
     if (runResult.payload?.conversation_id) rememberSession(runResult.payload.conversation_id);
     if (controller.signal.aborted) {
@@ -355,7 +456,16 @@ export async function cmdWorker(jobId) {
         native: runResult.native,
       });
     }
-    finalizeCompletedWorkerJob({ jobId, spec, driver, started, beforePorcelain, runResult, root });
+    finalizeCompletedWorkerJob({
+      jobId,
+      spec,
+      driver,
+      started,
+      beforePorcelain,
+      runResult,
+      channelMeta,
+      root,
+    });
   } catch (error) {
     recordWorkerFailure(jobId, error, root);
   } finally {

@@ -60,6 +60,16 @@ function appendWrappedBlock(lines, text, width, color = null) {
 }
 
 function appendOptionalMetadata(lines, job, diag, width) {
+  if (job.channel) {
+    const fb = job.fallback_used
+      ? style(
+          ` (fallback from ${job.fallback_from || 'primary'}` +
+            `${job.fallback_reason ? `: ${truncatePlain(job.fallback_reason, width - 38)}` : ''})`,
+          ANSI.yellow
+        )
+      : '';
+    lines.push(`  Channel: ${style(job.channel, ANSI.brightCyan)}${fb}`);
+  }
   if (job.conversation_id) {
     lines.push(`  Session: ${style(truncatePlain(job.conversation_id, width - 12), ANSI.dim)}`);
   }

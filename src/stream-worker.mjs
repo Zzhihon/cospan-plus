@@ -349,6 +349,11 @@ export async function runStreaming(opts) {
     return await finishChildExecution(opts, ctx, { exited, closed, parser });
   } catch (error) {
     if (!state.stopping && state.child?.pid) await life.cleanup();
+    try {
+      const snap = session.snapshot();
+      error.hadToolActivity =
+        (snap?.recent_activities?.length || 0) > 0 || (snap?.touched_files?.length || 0) > 0;
+    } catch {}
     if (!error.native) {
       try {
         error.native = session.finalize(state.exitCode).native;

@@ -13,6 +13,7 @@ export const TARGET_MODEL_SHORTCUTS = {
 export const BUILTIN_CONFIG = {
   permissions: 'unrestricted',
   updateCheck: true,
+  channels: {},
   defaults: {
     agy: {
       model: 'gemini-3.8-flash-medium',
@@ -163,9 +164,29 @@ function mergeGroupWithProvenance({
   }
 }
 
+function mergeChannelsWithProvenance({
+  targetChannels,
+  incomingChannels,
+  filePath,
+  scope,
+  overrides,
+  keys,
+}) {
+  if (!incomingChannels || typeof incomingChannels !== 'object' || Array.isArray(incomingChannels))
+    return;
+  for (const [targetId, list] of Object.entries(incomingChannels)) {
+    if (!Array.isArray(list)) continue;
+    targetChannels[targetId] = structuredClone(list);
+    const dotted = `channels.${targetId}`;
+    overrides[dotted] = { value: structuredClone(list), source: filePath, scope };
+    keys.push(dotted);
+  }
+}
+
 function mergeConfigLayer(base, layer, { filePath, scope, overrides }) {
   if (!layer || typeof layer !== 'object') return { merged: base, keys: [] };
   const out = structuredClone(base);
+  out.channels ||= {};
   const keys = [];
   if (isPermissionMode(layer.permissions)) {
     out.permissions = layer.permissions;
@@ -177,6 +198,14 @@ function mergeConfigLayer(base, layer, { filePath, scope, overrides }) {
     overrides.updateCheck = { value: layer.updateCheck, source: filePath, scope };
     keys.push('updateCheck');
   }
+  mergeChannelsWithProvenance({
+    targetChannels: out.channels,
+    incomingChannels: layer.channels,
+    filePath,
+    scope,
+    overrides,
+    keys,
+  });
   mergeGroupWithProvenance({
     targetGroup: out.defaults,
     incomingGroup: layer.defaults,

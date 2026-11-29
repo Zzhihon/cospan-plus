@@ -190,6 +190,10 @@ function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
   return {
     id: job.id,
     target: job.target,
+    channel: job.channel || null,
+    fallback_used: Boolean(job.fallback_used),
+    fallback_from: job.fallback_from || null,
+    fallback_reason: job.fallback_reason || null,
     status,
     model: job.model || null,
     effort: job.effort || null,

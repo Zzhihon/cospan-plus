@@ -89,7 +89,11 @@ const CANDIDATE_SPECS = {
   },
 };
 
-function isExecutableFile(filePath) {
+export function targetEnvVar(targetId) {
+  return CANDIDATE_SPECS[targetId]?.envVar || null;
+}
+
+export function isExecutableFile(filePath) {
   if (!filePath) return false;
   try {
     const stat = fs.statSync(filePath);

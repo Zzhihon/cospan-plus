@@ -1,11 +1,18 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { getDriver } from '../drivers/index.mjs';
 import {
+  pickFirstRunnableChannel,
+  resolveTargetChannels,
+  shortFailureSummary,
+  shouldFallbackOnFailure,
+} from '../fallback.mjs';
+import {
   buildSpawnCommand,
+  isExecutableFile,
   loadEffectiveConfig,
   resolveEffectivePermissions,
-  resolveTargetBinary,
 } from '../targets.mjs';
 import {
   DEFAULT_ASK_TIMEOUT,
@@ -61,6 +68,7 @@ export function cmdSend(opts) {
         permissions: record.permissions,
         model: record.model,
         effort: record.effort,
+        ...(record.channel ? { channel: record.channel } : {}),
         timeout: record.timeout,
         started_at: record.started_at,
       }) + '\n'
@@ -69,18 +77,22 @@ export function cmdSend(opts) {
   }
 
   const access = record.readonly ? 'readonly' : 'writable';
+  const channelNote = record.channel ? `, channel=${record.channel}` : '';
   process.stdout.write(
-    `Job ${record.id} started (target=${record.target}, access=${access}, ` +
+    `Job ${record.id} started (target=${record.target}${channelNote}, access=${access}, ` +
       `permissions=${record.permissions}, model=${record.model || 'default'}` +
       (record.effort ? `, effort=${record.effort}` : '') +
       `).\nCollect with: cospan wait ${record.id}\n`
   );
 }
 
-function executeForegroundAsk(driver, binary, inv, workspace, timeout, timeoutMs) {
-  const spawnCmd = buildSpawnCommand(binary, inv.args);
+function executeForegroundAsk(driver, channel, inv, workspace, timeout, timeoutMs) {
+  const fullArgs = [...(channel.argsPrefix || []), ...inv.args];
+  const spawnCmd = buildSpawnCommand(channel.binary, fullArgs);
+  const env = channel.env ? { ...process.env, ...channel.env } : process.env;
   const r = spawnSync(spawnCmd.cmd, spawnCmd.args, {
     cwd: inv.cwd || workspace,
+    env,
     input: inv.stdinText !== null ? inv.stdinText : undefined,
     encoding: 'utf8',
     timeout: timeoutMs + 15000,
@@ -89,8 +101,14 @@ function executeForegroundAsk(driver, binary, inv, workspace, timeout, timeoutMs
     windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
   });
   if (r.error) {
-    if (r.error.code === 'ETIMEDOUT') die(`ask timed out after ${timeout}`);
-    die(`failed to launch ${driver.id}: ${r.error.message}`);
+    if (r.error.code === 'ETIMEDOUT') {
+      throw Object.assign(new Error(`ask timed out after ${timeout}`), {
+        reason: 'response_timeout',
+      });
+    }
+    throw Object.assign(new Error(`failed to launch ${driver.id}: ${r.error.message}`), {
+      reason: 'launch_error',
+    });
   }
   try {
     return driver.parseForegroundOutput({
@@ -99,16 +117,58 @@ function executeForegroundAsk(driver, binary, inv, workspace, timeout, timeoutMs
       exitCode: r.status ?? 1,
     });
   } catch (err) {
-    die(err.message);
+    const diag = `${r.stdout || ''}\n${r.stderr || ''}`.trim();
+    throw Object.assign(err, { reason: err.reason || 'target_error', diagnosticText: diag });
   }
+}
+
+function runAskAcrossChannels({ driver, channels, inv, workspace, timeout, timeoutMs }) {
+  let fallbackFrom = null;
+  for (let i = 0; i < channels.length; i += 1) {
+    const ch = channels[i];
+    const hasNext = i < channels.length - 1;
+    const chLabel = ch.name || path.basename(ch.binary);
+    if (!isExecutableFile(ch.binary)) {
+      if (!hasNext) die(`target binary not found or not executable: ${ch.binary}`);
+      const nextLabel = channels[i + 1].name || path.basename(channels[i + 1].binary);
+      fallbackFrom ||= chLabel;
+      process.stderr.write(
+        `[cospan] ask channel=${chLabel} unavailable; falling back to channel=${nextLabel}\n`
+      );
+      continue;
+    }
+    try {
+      const parsed = executeForegroundAsk(driver, ch, inv, workspace, timeout, timeoutMs);
+      return { parsed, channel: ch.name || null, fallbackFrom };
+    } catch (err) {
+      const decision = shouldFallbackOnFailure({
+        error: err,
+        hadToolActivity: false,
+        hasNextChannel: hasNext,
+      });
+      if (!decision.fallback) die(err.message);
+      const nextLabel = channels[i + 1].name || path.basename(channels[i + 1].binary);
+      fallbackFrom ||= chLabel;
+      process.stderr.write(
+        `[cospan] ask channel=${chLabel} failed (${decision.category}: ` +
+          `${shortFailureSummary(err)}); falling back to channel=${nextLabel}\n`
+      );
+    }
+  }
+  die(`no runnable channel available for target "${driver.id}"`);
 }
 
 export function cmdAsk(opts) {
   if (!opts.to) die('`ask` requires `--to <agy|codex|claude|dsh>`');
   validatePermissionsFlags(opts);
   const driver = getDriver(opts.to);
-  const binary = resolveTargetBinary(driver.id);
-  if (!binary) {
+  const workspace = repoRoot(process.cwd());
+  const { config } = loadEffectiveConfig({
+    workspaceRoot: workspace,
+    explicitConfigPath: opts.config,
+  });
+  const channels = resolveTargetChannels(driver.id, config);
+  if (!pickFirstRunnableChannel(channels)) {
     const hint = driver.installHint || '';
     die(`target CLI "${driver.id}" is not installed or not found on PATH.\n${hint}`);
   }
@@ -117,11 +177,6 @@ export function cmdAsk(opts) {
   const timeoutMs = durationToMs(timeout);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) die(`invalid --timeout "${timeout}"`);
 
-  const workspace = repoRoot(process.cwd());
-  const { config } = loadEffectiveConfig({
-    workspaceRoot: workspace,
-    explicitConfigPath: opts.config,
-  });
   const permissions = resolveEffectivePermissions(config, driver.id, {
     restricted: Boolean(opts.restricted),
     unrestricted: Boolean(opts.unrestricted),
@@ -144,11 +199,21 @@ export function cmdAsk(opts) {
   });
 
   const t0 = Date.now();
-  const parsed = executeForegroundAsk(driver, binary, inv, workspace, timeout, timeoutMs);
+  const { parsed, channel, fallbackFrom } = runAskAcrossChannels({
+    driver,
+    channels,
+    inv,
+    workspace,
+    timeout,
+    timeoutMs,
+  });
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   maybeEmitUpdateNotice(config);
+  const channelTag = channel ? ` channel=${channel}` : '';
+  const fbTag = fallbackFrom ? ` (fallback from ${fallbackFrom})` : '';
+  const modelVal = resolvedCfg.model || 'default';
   process.stderr.write(
-    `[cospan] ask target=${driver.id} model=${resolvedCfg.model || 'default'}` +
+    `[cospan] ask target=${driver.id}${channelTag}${fbTag} model=${modelVal}` +
       (resolvedCfg.effort ? ` effort=${resolvedCfg.effort}` : '') +
       ` permissions=${permissions} duration=${elapsed}s\n`
   );

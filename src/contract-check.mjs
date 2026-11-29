@@ -84,13 +84,14 @@ export const CLI_CONTRACT_SPECS = {
   ],
 };
 
-function runHelpProbe(binary, probeArgs) {
-  const spawnCmd = buildSpawnCommand(binary, probeArgs);
+function runHelpProbe(binary, probeArgs, { argsPrefix = [], env = null } = {}) {
+  const spawnCmd = buildSpawnCommand(binary, [...argsPrefix, ...probeArgs]);
   const r = spawnSync(spawnCmd.cmd, spawnCmd.args, {
     encoding: 'utf8',
-    timeout: 5000,
+    timeout: 8000,
     windowsHide: true,
     windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
+    ...(env ? { env: { ...process.env, ...env } } : {}),
   });
   if (r.error) {
     return { ok: false, output: '', error: r.error.message };
@@ -102,7 +103,7 @@ function runHelpProbe(binary, probeArgs) {
   return { ok: true, output, error: null };
 }
 
-export function checkTargetCliContract(targetId, binary) {
+export function checkTargetCliContract(targetId, binary, { argsPrefix = [], env = null } = {}) {
   const probes = CLI_CONTRACT_SPECS[targetId];
   if (!probes) {
     return {
@@ -127,7 +128,7 @@ export function checkTargetCliContract(targetId, binary) {
   let verifiedFlags = 0;
 
   for (const probe of probes) {
-    const res = runHelpProbe(binary, probe.args);
+    const res = runHelpProbe(binary, probe.args, { argsPrefix, env });
     if (!res.ok) {
       return {
         ok: false,
@@ -153,6 +154,25 @@ export function checkTargetCliContract(targetId, binary) {
     missing_flags: missingFlags,
     error: null,
   };
+}
+
+export function checkTargetChannelsContracts(targetId, channels) {
+  const results = [];
+  let allOk = true;
+  for (const ch of channels || []) {
+    const report = checkTargetCliContract(targetId, ch.binary, {
+      argsPrefix: ch.argsPrefix || [],
+      env: ch.env || null,
+    });
+    results.push({
+      name: ch.name || null,
+      binary: ch.binary,
+      argsPrefix: ch.argsPrefix || [],
+      ...report,
+    });
+    if (!report.ok) allOk = false;
+  }
+  return { allOk, channels: results };
 }
 
 export function checkAllInstalledContracts(discovered) {

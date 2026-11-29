@@ -1,8 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { checkAllInstalledContracts } from '../contract-check.mjs';
+import { checkAllInstalledContracts, checkTargetChannelsContracts } from '../contract-check.mjs';
 import { getDriver, listActiveTargetIds } from '../drivers/index.mjs';
+import {
+  normalizeTargetChannelsList,
+  pickFirstRunnableChannel,
+  resolveTargetChannels,
+} from '../fallback.mjs';
 import { runInstall } from '../installer.mjs';
 import { excerpt } from '../observation.mjs';
 import {
@@ -10,8 +15,10 @@ import {
   cospanHomeDir,
   discoverAllTargets,
   globalConfigFilePath,
+  isExecutableFile,
   loadEffectiveConfig,
   resolveEffectivePermissions,
+  targetEnvVar,
   trajectoryConfigFilePath,
   workspaceTrajectoryDir,
   writeConfigTemplate,
@@ -24,7 +31,7 @@ import {
   formatUpdateStatusLine,
 } from '../update-check.mjs';
 
-function pingTarget(targetId, binary, config) {
+function pingTarget(targetId, channel, config) {
   const driver = getDriver(targetId);
   const resolvedCfg = driver.resolveConfig({ kind: 'ask', config });
   const workspace = repoRoot();
@@ -39,11 +46,14 @@ function pingTarget(targetId, binary, config) {
     readonly: true,
     permissions,
   });
-  const spawnCmd = buildSpawnCommand(binary, inv.args);
+  const fullArgs = [...(channel.argsPrefix || []), ...inv.args];
+  const spawnCmd = buildSpawnCommand(channel.binary, fullArgs);
+  const env = channel.env ? { ...process.env, ...channel.env } : process.env;
   const t0 = Date.now();
   return new Promise((resolve) => {
     const child = spawn(spawnCmd.cmd, spawnCmd.args, {
       cwd: inv.cwd || workspace,
+      env,
       windowsHide: true,
       windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
       stdio: [inv.stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
@@ -103,8 +113,20 @@ function printDoctorTargetBlock(id, info, contractReport, pingReport) {
   process.stdout.write(
     `  ${id.padEnd(8)} ${statusLabel.padEnd(20)} ${info.binary || '-'}${versionSuffix}\n`
   );
-  if (contractReport)
+  if (Array.isArray(info.channels) && info.channels.length > 0) {
+    for (let i = 0; i < info.channels.length; i += 1) {
+      const ch = info.channels[i];
+      const role = i === 0 ? 'primary' : `fallback #${i}`;
+      const prefix = ch.argsPrefix?.length ? ` ${ch.argsPrefix.join(' ')}` : '';
+      const mark = ch.installed ? 'READY' : 'MISSING';
+      const chContract = contractReport?.channels?.[i];
+      const contractSuffix = chContract ? ` · ${formatContractLine(chContract)}` : '';
+      const line = `channel[${ch.name}] (${role}, ${mark}): ${ch.binary}${prefix}${contractSuffix}`;
+      process.stdout.write(`           ${line}\n`);
+    }
+  } else if (contractReport) {
     process.stdout.write(`           contract: ${formatContractLine(contractReport)}\n`);
+  }
   if (pingReport) {
     const model = pingReport.model || 'default';
     const msg = pingReport.ok
@@ -112,6 +134,44 @@ function printDoctorTargetBlock(id, info, contractReport, pingReport) {
       : `FAILED (${pingReport.error})`;
     process.stdout.write(`           ping: ${msg}\n`);
   }
+}
+
+function enrichDiscoveredWithChannels(discovered, config) {
+  for (const [id, info] of Object.entries(discovered)) {
+    const envVar = targetEnvVar(id);
+    if (envVar && process.env[envVar]) continue;
+    const configured = normalizeTargetChannelsList(config?.channels?.[id]);
+    if (!configured.length) continue;
+    info.channels = configured.map((ch) => ({
+      ...ch,
+      installed: isExecutableFile(ch.binary),
+    }));
+    const runnable = pickFirstRunnableChannel(configured);
+    if (runnable) {
+      info.installed = true;
+      info.binary = runnable.binary;
+    }
+  }
+}
+
+function checkDoctorContracts(discovered) {
+  const base = checkAllInstalledContracts(discovered);
+  for (const [id, info] of Object.entries(discovered)) {
+    if (!info?.driverReady || !Array.isArray(info.channels) || !info.channels.length) continue;
+    const chReport = checkTargetChannelsContracts(id, info.channels);
+    base.contracts[id] = {
+      ok: chReport.allOk,
+      channels: chReport.channels,
+      probes_checked: chReport.channels.reduce((s, c) => s + c.probes_checked, 0),
+      verified_flags: chReport.channels.reduce((s, c) => s + c.verified_flags, 0),
+      missing_flags: chReport.channels.flatMap((c) =>
+        (c.missing_flags || []).map((f) => `[${c.name}] ${f}`)
+      ),
+      error: chReport.channels.find((c) => c.error)?.error || null,
+    };
+    if (!chReport.allOk) base.allOk = false;
+  }
+  return base;
 }
 
 function printStaleOverridesWarning(staleOverrides) {
@@ -136,8 +196,9 @@ export async function cmdDoctor(opts) {
     workspaceRoot: repoRoot(),
     explicitConfigPath: opts.config,
   });
+  enrichDiscoveredWithChannels(discovered, config);
   const staleOverrides = detectStaleConfigOverrides(overrides);
-  const contractCheck = opts.check ? checkAllInstalledContracts(discovered) : null;
+  const contractCheck = opts.check ? checkDoctorContracts(discovered) : null;
   if (contractCheck && !contractCheck.allOk) process.exitCode = 1;
 
   const updateInfo = await checkForUpdate({ offline: Boolean(opts.offline), config });
@@ -146,7 +207,11 @@ export async function cmdDoctor(opts) {
     const active = listActiveTargetIds().filter((id) => discovered[id]?.installed);
     await Promise.all(
       active.map(async (id) => {
-        pings[id] = await pingTarget(id, discovered[id].binary, config);
+        const ch = pickFirstRunnableChannel(resolveTargetChannels(id, config)) || {
+          binary: discovered[id].binary,
+          argsPrefix: [],
+        };
+        pings[id] = await pingTarget(id, ch, config);
       })
     );
   }

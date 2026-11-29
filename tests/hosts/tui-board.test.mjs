@@ -31,6 +31,10 @@ function makeFixtureBoard() {
     {
       id: 'claude-261127-aaa111',
       target: 'claude',
+      channel: 'aione',
+      fallback_used: true,
+      fallback_from: 'official',
+      fallback_reason: 'network_or_proxy_error: proxy unreachable',
       status: 'running',
       model: 'sonnet',
       effort: 'high',
@@ -280,6 +284,8 @@ test('tui render fits exact rows and columns in wide, narrow, and confirm views'
       assert.match(plain, /COSPAN BOARD/);
       if (tab === 'overview') {
         assert.match(plain, /wt:feat-lock/);
+        assert.match(plain, /\[fb:aione\]/);
+        assert.match(plain, /Channel: aione \(fallback from official/);
         assert.match(plain, /Recent Activity/);
       }
       if (tab === 'log') {

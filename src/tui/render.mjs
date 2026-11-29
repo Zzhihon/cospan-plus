@@ -141,6 +141,13 @@ function renderHeader(board, state, cols) {
   return style(padLine(full, cols), ANSI.bgHeader);
 }
 
+function formatChannelTag(job) {
+  if (!job.channel) return '';
+  const name = truncatePlain(job.channel, 10, '');
+  if (job.fallback_used) return style(` [fb:${name}]`, ANSI.brightYellow);
+  return style(`@${name}`, ANSI.dim);
+}
+
 function formatJobTitleRow(job, width, selected, tick) {
   const st = statusInfo(job.status, tick);
   const pointer = selected ? style('▸', ANSI.brightCyan, ANSI.bold) : ' ';
@@ -157,7 +164,8 @@ function formatJobTitleRow(job, width, selected, tick) {
 
   const leftPart =
     `${pointer} ${style(st.icon, st.color)} ` +
-    `${style(job.target, targetColor, ANSI.bold)} ` +
+    `${style(job.target, targetColor, ANSI.bold)}` +
+    `${formatChannelTag(job)} ` +
     `${style(`${modelStr}${effortStr}`, ANSI.dim)}${roTag}${wtTag}`;
   const timeW = displayWidth(timeText);
   const leftMax = Math.max(8, width - timeW - 2);
