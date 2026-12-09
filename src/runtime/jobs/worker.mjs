@@ -10,7 +10,13 @@ import {
 } from './envelope.mjs';
 import { getDriver } from '../drivers/index.mjs';
 import { runStreaming } from './stream-worker.mjs';
-import { buildSpawnCommand, resolveTargetBinary } from '../targets/registry.mjs';
+import { buildSpawnCommand, isExecutableFile } from '../targets/registry.mjs';
+import {
+  pickFirstRunnableChannel,
+  resolveTargetChannels,
+  shortFailureSummary,
+  shouldFallbackOnFailure,
+} from '../targets/fallback.mjs';
 import {
   loadEffectiveConfig,
   resolveEffectivePermissions,
@@ -48,13 +54,14 @@ function buildInitialJobRecord(p) {
   };
 }
 
-function resolveRequiredTargetBinary(driver) {
-  const binary = resolveTargetBinary(driver.id);
-  if (!binary) {
+function resolveRequiredTargetChannels(driver, config) {
+  const channels = resolveTargetChannels(driver.id, config);
+  const firstChannel = pickFirstRunnableChannel(channels);
+  if (!firstChannel) {
     const hint = driver.installHint || '';
     die(`target CLI "${driver.id}" is not installed or not found on PATH.\n${hint}`);
   }
-  return binary;
+  return { channels, firstChannel };
 }
 
 export function launchDetachedJob(opts) {
@@ -79,9 +86,9 @@ export function launchDetachedJob(opts) {
     cwd = process.cwd(),
   } = opts;
   const driver = getDriver(target);
-  const binary = resolveRequiredTargetBinary(driver);
   const root = repoRoot(cwd);
   const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
+  const { channels, firstChannel } = resolveRequiredTargetChannels(driver, config);
   const effectivePermissions = permissions || resolveEffectivePermissions(config, driver.id);
   const resolvedCfg = resolveJobModelAndEffort({ driver, model, effort, config, prior });
   const id = makeJobId(driver.id);
@@ -97,12 +104,14 @@ export function launchDetachedJob(opts) {
     effort_inherit: driver.id !== 'agy' && resolvedCfg.effort === null,
     timeout,
     cwd,
+    ...(firstChannel.name ? { channel: firstChannel.name } : {}),
     ...resolveJobAttribution(callerHost, callerSessionId, flowMeta),
   };
   const spec = {
     id,
     target: driver.id,
-    binary,
+    binary: firstChannel.binary,
+    channels,
     prompt,
     ...baseMeta,
     conversation_id: conversationId,
@@ -161,6 +170,7 @@ function finalizeCompletedWorkerJob({
   started,
   beforePorcelain,
   runResult,
+  channelMeta,
   root,
 }) {
   const delta = computePorcelainDelta(beforePorcelain, gitPorcelain(spec.cwd));
@@ -174,8 +184,11 @@ function finalizeCompletedWorkerJob({
   const effortTag = spec.effort ? ` effort=${spec.effort}` : '';
   const permTag = spec.permissions || 'unrestricted';
   const sessionTag = runResult.payload?.conversation_id || 'none';
+  const channelTag = channelMeta?.channel ? ` channel=${channelMeta.channel}` : '';
+  const fbTag = channelMeta?.fallback_used ? ` (fallback from ${channelMeta.fallback_from})` : '';
+  const modelVal = spec.model || 'default';
   process.stderr.write(
-    `[cospan] target=${driver.id} model=${spec.model || 'default'}${effortTag} ` +
+    `[cospan] target=${driver.id}${channelTag}${fbTag} model=${modelVal}${effortTag} ` +
       `permissions=${permTag} duration=${elapsed}s session=${sessionTag}\n`
   );
 
@@ -186,6 +199,7 @@ function finalizeCompletedWorkerJob({
       status: 'done',
       warnings: hasWarnings,
       native: runResult.native,
+      ...(channelMeta || {}),
       ...(runResult.payload?.usage ? { usage: runResult.payload.usage } : {}),
     },
     root
@@ -209,12 +223,107 @@ function rememberWorkerSession(jobId, driverId, convId, root) {
   }, root);
 }
 
-function buildWorkerTargetEnv(spec) {
+function buildWorkerTargetEnv(spec, channelEnv = null) {
   const flowEnv = spec.flow_id
     ? { COSPAN_FLOW_ID: spec.flow_id, COSPAN_PARENT_JOB_ID: spec.id }
     : null;
-  if (!flowEnv && !spec.env) return process.env;
-  return { ...process.env, ...flowEnv, ...spec.env };
+  if (!flowEnv && !spec.env && !channelEnv) return process.env;
+  return { ...process.env, ...channelEnv, ...flowEnv, ...spec.env };
+}
+
+function channelLabel(ch) {
+  return ch.name || path.basename(ch.binary);
+}
+
+function specChannels(spec) {
+  if (Array.isArray(spec.channels) && spec.channels.length > 0) return spec.channels;
+  return [{ name: spec.channel || null, binary: spec.binary, argsPrefix: [] }];
+}
+
+function buildChannelMeta(ch, fallbackFrom, fallbackReason) {
+  return {
+    ...(ch.name ? { channel: ch.name } : {}),
+    ...(fallbackFrom
+      ? { fallback_used: true, fallback_from: fallbackFrom, fallback_reason: fallbackReason }
+      : {}),
+  };
+}
+
+async function runChannelsWithFallback({
+  channels,
+  driver,
+  inv,
+  spec,
+  job,
+  beforePorcelain,
+  signal,
+  root,
+  rememberSession,
+}) {
+  let fallbackFrom = null;
+  let fallbackReason = null;
+
+  for (let i = 0; i < channels.length; i += 1) {
+    const ch = channels[i];
+    const hasNext = i < channels.length - 1;
+    const chLabel = channelLabel(ch);
+    if (!ch.explicitEnv && !isExecutableFile(ch.binary)) {
+      if (!hasNext) {
+        throw Object.assign(new Error(`target binary not found or not executable: ${ch.binary}`), {
+          reason: 'launch_error',
+        });
+      }
+      fallbackFrom ||= chLabel;
+      fallbackReason = `launch_error: binary not found (${ch.binary})`;
+      const nextLabel = channelLabel(channels[i + 1]);
+      process.stderr.write(
+        `[cospan] channel=${chLabel} unavailable (${ch.binary}); falling back to ${nextLabel}\n`
+      );
+      continue;
+    }
+
+    const channelMeta = buildChannelMeta(ch, fallbackFrom, fallbackReason);
+    if (Object.keys(channelMeta).length > 0) updateJob(job.id, channelMeta, root);
+
+    const spawnCmd = buildSpawnCommand(ch.binary, [...(ch.argsPrefix || []), ...inv.args]);
+    try {
+      const runResult = await runStreaming({
+        driver,
+        binary: spawnCmd.cmd,
+        args: spawnCmd.args,
+        windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
+        stdinText: inv.stdinText,
+        cwd: inv.cwd || spec.cwd,
+        env: buildWorkerTargetEnv(spec, ch.env || null),
+        job,
+        budget: durationToMs(spec.timeout),
+        signal,
+        update: (fields) => updateJob(job.id, fields, root),
+        conversation: rememberSession,
+      });
+      return { runResult, channelMeta };
+    } catch (error) {
+      const workspaceMutated =
+        computePorcelainDelta(beforePorcelain, gitPorcelain(spec.cwd)).length > 0;
+      const decision = shouldFallbackOnFailure({
+        error,
+        workspaceMutated,
+        hadToolActivity: Boolean(error.hadToolActivity),
+        aborted: signal.aborted,
+        hasNextChannel: hasNext,
+      });
+      if (!decision.fallback) throw error;
+      fallbackFrom ||= chLabel;
+      fallbackReason = `${decision.category}: ${shortFailureSummary(error)}`;
+      const nextLabel = channelLabel(channels[i + 1]);
+      process.stderr.write(
+        `[cospan] channel=${chLabel} failed (${fallbackReason}); falling back to ${nextLabel}\n`
+      );
+    }
+  }
+  throw Object.assign(new Error(`no runnable channel available for target "${driver.id}"`), {
+    reason: 'launch_error',
+  });
 }
 
 export async function cmdWorker(jobId) {
@@ -243,22 +352,17 @@ export async function cmdWorker(jobId) {
         permissions: spec.permissions || 'unrestricted',
         conversationId: spec.conversation_id,
       });
-      const spawnCmd = buildSpawnCommand(spec.binary, inv.args);
       const rememberSession = (convId) => rememberWorkerSession(jobId, driver.id, convId, root);
-
-      const runResult = await runStreaming({
+      const { runResult, channelMeta } = await runChannelsWithFallback({
+        channels: specChannels(spec),
         driver,
-        binary: spawnCmd.cmd,
-        args: spawnCmd.args,
-        windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
-        stdinText: inv.stdinText,
-        cwd: inv.cwd || spec.cwd,
-        env: buildWorkerTargetEnv(spec),
+        inv,
+        spec,
         job,
-        budget: durationToMs(spec.timeout),
+        beforePorcelain,
         signal,
-        update: (fields) => updateJob(jobId, fields, root),
-        conversation: rememberSession,
+        root,
+        rememberSession,
       });
       if (runResult.payload?.conversation_id) rememberSession(runResult.payload.conversation_id);
       if (signal.aborted) {
@@ -274,6 +378,7 @@ export async function cmdWorker(jobId) {
         started,
         beforePorcelain,
         runResult,
+        channelMeta,
         root,
       });
     },

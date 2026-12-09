@@ -1,7 +1,14 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { getDriver } from '../runtime/drivers/index.mjs';
-import { buildSpawnCommand, resolveTargetBinary } from '../runtime/targets/registry.mjs';
+import { buildSpawnCommand, isExecutableFile } from '../runtime/targets/registry.mjs';
+import {
+  pickFirstRunnableChannel,
+  resolveTargetChannels,
+  shortFailureSummary,
+  shouldFallbackOnFailure,
+} from '../runtime/targets/fallback.mjs';
 import { loadEffectiveConfig, resolveEffectivePermissions } from '../runtime/targets/config.mjs';
 import { DEFAULT_ASK_TIMEOUT, die, durationToMs } from '../runtime/jobs/contract.mjs';
 import {
@@ -69,8 +76,9 @@ export async function cmdSend(opts) {
   });
 
   const access = record.readonly ? 'readonly' : 'writable';
+  const channelNote = record.channel ? `, channel=${record.channel}` : '';
   const summary =
-    `target=${record.target}, access=${access}, permissions=${record.permissions}, ` +
+    `target=${record.target}${channelNote}, access=${access}, permissions=${record.permissions}, ` +
     `model=${record.model || 'default'}` +
     (record.effort ? `, effort=${record.effort}` : '');
 
@@ -88,6 +96,7 @@ export async function cmdSend(opts) {
         permissions: record.permissions,
         model: record.model,
         effort: record.effort,
+        ...(record.channel ? { channel: record.channel } : {}),
         timeout: record.timeout,
         started_at: record.started_at,
       }) + '\n'
@@ -144,19 +153,29 @@ async function stopForegroundTree(child, killSignal, initialRows = null) {
   }
 }
 
-function runForegroundChild(spawnCmd, { cwd, stdinText, driverId, timeout, timeoutMs }) {
+function runForegroundChild(
+  spawnCmd,
+  { cwd, env = process.env, stdinText, driverId, timeout, timeoutMs }
+) {
   return new Promise((resolve) => {
     const hasStdin = stdinText !== null && stdinText !== undefined;
     let child;
     try {
       child = spawn(spawnCmd.cmd, spawnCmd.args, {
         cwd,
+        env,
         stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
       });
     } catch (err) {
-      resolve({ failure: { message: `failed to launch ${driverId}: ${err.message}`, code: 1 } });
+      resolve({
+        failure: {
+          message: `failed to launch ${driverId}: ${err.message}`,
+          code: 1,
+          reason: 'launch_error',
+        },
+      });
       return;
     }
 
@@ -177,7 +196,11 @@ function runForegroundChild(spawnCmd, { cwd, stdinText, driverId, timeout, timeo
       process.removeListener('SIGTERM', onSigterm);
     };
 
-    const fail = async (message, code = 1, { killSignal = 'SIGKILL' } = {}) => {
+    const fail = async (
+      message,
+      code = 1,
+      { killSignal = 'SIGKILL', reason = 'target_error' } = {}
+    ) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -187,7 +210,7 @@ function runForegroundChild(spawnCmd, { cwd, stdinText, driverId, timeout, timeo
       const initialRows = alive ? processTable() : null;
       destroyChildPipes(child);
       if (alive) await stopForegroundTree(child, killSignal, initialRows);
-      resolve({ failure: { message, code } });
+      resolve({ failure: { message, code, reason } });
     };
 
     const complete = (code, signal) => {
@@ -204,7 +227,8 @@ function runForegroundChild(spawnCmd, { cwd, stdinText, driverId, timeout, timeo
       });
     };
 
-    const onSigterm = () => fail('ask interrupted by SIGTERM', 143, { killSignal: 'SIGTERM' });
+    const onSigterm = () =>
+      fail('ask interrupted by SIGTERM', 143, { killSignal: 'SIGTERM', reason: 'canceled' });
 
     const onChunk = (chunks, chunk) => {
       if (settled) return;
@@ -217,7 +241,10 @@ function runForegroundChild(spawnCmd, { cwd, stdinText, driverId, timeout, timeo
     };
 
     child.once('error', (err) => {
-      fail(`failed to launch ${driverId}: ${err.message}`, 1, { killSignal: null });
+      fail(`failed to launch ${driverId}: ${err.message}`, 1, {
+        killSignal: null,
+        reason: 'launch_error',
+      });
     });
 
     child.once('exit', (code, signal) => {
@@ -253,21 +280,28 @@ function runForegroundChild(spawnCmd, { cwd, stdinText, driverId, timeout, timeo
 
     process.on('SIGTERM', onSigterm);
     cancelExecTimer = scheduleDeadline(timeoutMs + ASK_TIMEOUT_GRACE_MS, () => {
-      fail(`ask timed out after ${timeout}`);
+      fail(`ask timed out after ${timeout}`, 1, { reason: 'response_timeout' });
     });
   });
 }
 
-async function executeForegroundAsk(driver, binary, inv, workspace, timeout, timeoutMs) {
-  const spawnCmd = buildSpawnCommand(binary, inv.args);
+async function executeForegroundAsk(driver, channel, inv, workspace, timeout, timeoutMs) {
+  const spawnCmd = buildSpawnCommand(channel.binary, [...(channel.argsPrefix || []), ...inv.args]);
+  const env = channel.env ? { ...process.env, ...channel.env } : process.env;
   const res = await runForegroundChild(spawnCmd, {
     cwd: inv.cwd || workspace,
+    env,
     stdinText: inv.stdinText,
     driverId: driver.id,
     timeout,
     timeoutMs,
   });
-  if (res.failure) die(res.failure.message, res.failure.code);
+  if (res.failure) {
+    throw Object.assign(new Error(res.failure.message), {
+      reason: res.failure.reason || 'target_error',
+      exitCode: res.failure.code ?? 1,
+    });
+  }
   let parsed;
   try {
     parsed = driver.parseForegroundOutput({
@@ -277,23 +311,77 @@ async function executeForegroundAsk(driver, binary, inv, workspace, timeout, tim
       signal: res.signal,
     });
   } catch (err) {
-    die(err.message);
+    const diag = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+    throw Object.assign(err, {
+      reason: err.reason || 'target_error',
+      diagnosticText: diag,
+      exitCode: 1,
+    });
   }
   if (res.stdinError || !res.stdinFinished) {
     const detail = res.stdinError
       ? res.stdinError.message
       : 'stdin did not finish writing before exit';
-    die(`failed to write prompt to ${driver.id}: ${detail}`);
+    throw Object.assign(new Error(`failed to write prompt to ${driver.id}: ${detail}`), {
+      reason: 'target_error',
+      exitCode: 1,
+    });
   }
   return parsed;
+}
+
+function askChannelLabel(ch) {
+  return ch.name || path.basename(ch.binary);
+}
+
+async function runAskAcrossChannels({ driver, channels, inv, workspace, timeout, timeoutMs }) {
+  let fallbackFrom = null;
+  for (let i = 0; i < channels.length; i += 1) {
+    const ch = channels[i];
+    const hasNext = i < channels.length - 1;
+    const chLabel = askChannelLabel(ch);
+    if (!ch.explicitEnv && !isExecutableFile(ch.binary)) {
+      if (!hasNext) die(`target binary not found or not executable: ${ch.binary}`);
+      fallbackFrom ||= chLabel;
+      const nextLabel = askChannelLabel(channels[i + 1]);
+      process.stderr.write(
+        `[cospan] ask channel=${chLabel} unavailable; falling back to channel=${nextLabel}\n`
+      );
+      continue;
+    }
+    try {
+      const parsed = await executeForegroundAsk(driver, ch, inv, workspace, timeout, timeoutMs);
+      return { parsed, channel: ch.name || null, fallbackFrom };
+    } catch (err) {
+      const decision = shouldFallbackOnFailure({
+        error: err,
+        workspaceMutated: false,
+        hadToolActivity: false,
+        hasNextChannel: hasNext,
+      });
+      if (!decision.fallback) die(err.message, err.exitCode || 1);
+      fallbackFrom ||= chLabel;
+      const nextLabel = askChannelLabel(channels[i + 1]);
+      process.stderr.write(
+        `[cospan] ask channel=${chLabel} failed (${decision.category}: ` +
+          `${shortFailureSummary(err)}); falling back to channel=${nextLabel}\n`
+      );
+    }
+  }
+  die(`no runnable channel available for target "${driver.id}"`);
 }
 
 export async function cmdAsk(opts) {
   if (!opts.to) die('`ask` requires `--to <agy|codex|claude|dsh|grok>`');
   validatePermissionsFlags(opts);
   const driver = getDriver(opts.to);
-  const binary = resolveTargetBinary(driver.id);
-  if (!binary) {
+  const workspace = repoRoot(process.cwd());
+  const { config } = loadEffectiveConfig({
+    workspaceRoot: workspace,
+    explicitConfigPath: opts.config,
+  });
+  const channels = resolveTargetChannels(driver.id, config);
+  if (!pickFirstRunnableChannel(channels)) {
     const hint = driver.installHint || '';
     die(`target CLI "${driver.id}" is not installed or not found on PATH.\n${hint}`);
   }
@@ -302,11 +390,6 @@ export async function cmdAsk(opts) {
   const timeoutMs = durationToMs(timeout);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) die(`invalid --timeout "${timeout}"`);
 
-  const workspace = repoRoot(process.cwd());
-  const { config } = loadEffectiveConfig({
-    workspaceRoot: workspace,
-    explicitConfigPath: opts.config,
-  });
   const permissions = resolveEffectivePermissions(config, driver.id, {
     restricted: Boolean(opts.restricted),
     unrestricted: Boolean(opts.unrestricted),
@@ -329,11 +412,21 @@ export async function cmdAsk(opts) {
   });
 
   const t0 = Date.now();
-  const parsed = await executeForegroundAsk(driver, binary, inv, workspace, timeout, timeoutMs);
+  const { parsed, channel, fallbackFrom } = await runAskAcrossChannels({
+    driver,
+    channels,
+    inv,
+    workspace,
+    timeout,
+    timeoutMs,
+  });
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   maybeEmitUpdateNotice(config);
+  const channelTag = channel ? ` channel=${channel}` : '';
+  const fbTag = fallbackFrom ? ` (fallback from ${fallbackFrom})` : '';
+  const modelVal = resolvedCfg.model || 'default';
   process.stderr.write(
-    `[cospan] ask target=${driver.id} model=${resolvedCfg.model || 'default'}` +
+    `[cospan] ask target=${driver.id}${channelTag}${fbTag} model=${modelVal}` +
       (resolvedCfg.effort ? ` effort=${resolvedCfg.effort}` : '') +
       ` permissions=${permissions} duration=${elapsed}s\n`
   );
