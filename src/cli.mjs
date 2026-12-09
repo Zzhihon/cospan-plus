@@ -19,6 +19,7 @@ const SUBCOMMAND_HANDLERS = {
   cancel: cmdCancel,
   restart: cmdRestart,
   status: cmdStatus,
+  board: async (opts) => (await import('./cli/board.mjs')).cmdBoard(opts),
   flow: async (opts) => (await import('./cli/flow.mjs')).cmdFlow(opts),
   config: cmdConfig,
   doctor: cmdDoctor,

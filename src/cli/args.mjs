@@ -18,6 +18,8 @@ const VALUE_FLAGS = new Set([
   '--prompt-file',
   '--host',
   '--config',
+  '--filter',
+  '--interval',
 ]);
 
 const BOOL_FLAGS = new Set([
@@ -41,6 +43,7 @@ const BOOL_FLAGS = new Set([
   '--check',
   '--ping',
   '--offline',
+  '--once',
   '--help',
   '-h',
   '--version',
@@ -199,6 +202,7 @@ export function printHelp() {
     '  cospan cancel <job-id>',
     '  cospan restart <job-id> [--wait] [--timeout <dur>]',
     '  cospan status [<job-id>]',
+    '  cospan board [<workspace>] [--filter <all|running|target>] [--interval <dur>] [--once]',
     '  cospan flow <name|path> [--wait] [--foreground] [--restricted|--unrestricted]',
     '    [--timeout <dur>] [--config <path>] [--json] (--prompt <t> | --prompt-file <p> | --stdin)',
     '    (`--restricted` propagates restricted target permissions across child harness turns)',
