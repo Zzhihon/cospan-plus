@@ -87,6 +87,37 @@ https://github.com/user-attachments/assets/43384bfd-ca36-4d6b-9074-84ca5257cc20
 
 </details>
 
+## 可信的第二意见
+
+`cospan review` 让其他模型复核你的改动，并把结论绑定到它们实际看到的代码：
+
+```bash
+cospan review --by codex/sol,claude/opus --author claude --wait
+cospan review accept <review-id> A1 B2    # 这条说得对
+cospan review reject <review-id> A3       # 这条不成立
+cospan review stats                       # 各模型的结论被采纳的比例，按代码作者区分
+```
+
+- **同一份快照**：所有模型读同一份代码（含未提交的改动），你可以继续编辑。之后改过的文件，相关结论会被标出。
+- **看得出是否一致**：每条结论都注明是否有其他模型指出同一位置。
+- **积累你自己的战绩**：换个模型复核并不总是更好，所以 Cospan 会统计谁复核谁的代码时，结论被你采纳得更多。
+
+`cospan inbox` 列出所有工作区里等你处理的事；`cospan overview [<项目>]` 说明每个项目到哪了：哪些会话在等你回答、哪些 agent 在跑、还有多少没提交。它读取 Orca 的实时状态，加上 `--status-url` 还能读 `kg serve` 的项目看板；看板里没有的项目只显示状态，不显示对话内容。[`orca/`](orca/) 里的 Orca 插件把两者放进侧边栏和状态栏：`orca plugin dev load <cospan 仓库>/orca`。
+
+## 隔离
+
+| 任务           | 在哪里运行                            | 什么会进入你的目录                                                                         |
+| :------------- | :------------------------------------ | :----------------------------------------------------------------------------------------- |
+| `--readonly`   | 派发时生成的一次性快照                | 没有                                                                                       |
+| 写任务（默认） | 独立的 git worktree，包含未提交的改动 | `cospan accept <id>` 之后才进入，只改文件，不暂存也不提交；`cospan reject <id>` 会保留补丁 |
+| `--in-place`   | 你的目录                              | 全部，立即生效                                                                             |
+
+在 macOS 上，系统还会禁止任务写入原目录，shell 命令也不例外；其他系统目前只有目录隔离。仓库没有提交或含子模块时在原地运行；flow 的写步骤共用 flow 的目录。在 `config.json` 里设置 `"isolation": false` 可以关闭。
+
+Cospan 启动的 agent 最多可以再派发 `maxDepth` 层（默认 2）。后台任务会继承调用方会话的代理；如果那个代理只服务会话自身，就给目标单独配置：`{"defaults": {"agy": {"env": {"HTTPS_PROXY": "http://127.0.0.1:7897"}}}}`（`null` 表示删除变量）。
+
+其他 [ACP](https://agentclientprotocol.com) agent 可以通过 [`acpx`](https://github.com/openclaw/acpx) 单次运行：`cospan send --to acpx --model opencode --prompt "..."`。
+
 <a id="cospan-flow"></a>
 
 ## <img src="assets/icons/cospan-flow.svg" width="22" height="22" alt=""> cospan-flow 工作流
