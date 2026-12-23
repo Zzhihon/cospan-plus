@@ -5864,7 +5864,7 @@ ol.cospan-md-list {
             if (capGridSig !== nextCapGridSig) {
               capGridSig = nextCapGridSig;
               capGrid.textContent = '';
-              const caps = ['agy', 'codex', 'claude', 'dsh', 'grok', 'flow'];
+              const caps = ['agy', 'codex', 'claude', 'dsh', 'grok', 'acpx', 'flow'];
               for (const id of caps) {
                 const cmd = `/cospan-${id}`;
                 const copyKey = `cap:${id}`;

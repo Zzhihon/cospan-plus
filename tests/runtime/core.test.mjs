@@ -116,10 +116,10 @@ test('writable dirty context + workspace delta vs --readonly guard warning vs --
     // Pre-existing dirty file
     fs.writeFileSync(path.join(repo, 'dirty.txt'), 'user uncommitted\n');
 
-    const sendRw = runCospan(['send', '--to', 'agy', '--json', '--prompt', 'Add generated.txt'], {
-      cwd: repo,
-      env: { FAKE_AGY_TOUCH_FILE: 'generated.txt' },
-    });
+    const sendRw = runCospan(
+      ['send', '--to', 'agy', '--in-place', '--json', '--prompt', 'Add generated.txt'],
+      { cwd: repo, env: { FAKE_AGY_TOUCH_FILE: 'generated.txt' } }
+    );
     assert.equal(sendRw.code, 0, sendRw.stderr);
     const { job_id: rwId } = JSON.parse(sendRw.stdout);
     const rwOut = runCospan(['wait', rwId, '--timeout', '10s'], { cwd: repo });
@@ -129,9 +129,9 @@ test('writable dirty context + workspace delta vs --readonly guard warning vs --
     assert.match(rwOut.stdout, /\[cospan workspace delta\]/);
     assert.match(rwOut.stdout, /generated\.txt/);
 
-    // Readonly violation emits explicit guard warning
+    // Without the OS write guard (restricted mode), a readonly violation is still reported
     const sendRo = runCospan(
-      ['send', '--to', 'agy', '--readonly', '--json', '--prompt', 'Inspect only'],
+      ['send', '--to', 'agy', '--readonly', '--restricted', '--json', '--prompt', 'Inspect only'],
       {
         cwd: repo,
         env: { FAKE_AGY_TOUCH_FILE: 'rogue.txt' },

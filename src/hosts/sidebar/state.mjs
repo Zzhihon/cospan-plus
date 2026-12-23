@@ -498,6 +498,8 @@ export function deleteBoardJob(workspaceInput, jobId, { includeFlowRepos = false
       const victims = (state.jobs || []).filter((j) => matchesDeletionTarget(j, targetId));
       if (!victims.length) return { running: false, removed: [] };
       if (victims.some(isJobActive)) return { running: true, removed: [] };
+      const pending = victims.find((j) => j.isolation?.state === 'pending');
+      if (pending) return { pending: pending.id, removed: [] };
       const victimIds = new Set(victims.map((j) => j.id));
       state.jobs = (state.jobs || []).filter((j) => !victimIds.has(j.id));
       for (const v of victims) {
@@ -510,6 +512,13 @@ export function deleteBoardJob(workspaceInput, jobId, { includeFlowRepos = false
         targetId,
         'running',
         `Cannot delete running job "${targetId}" — stop it first.`
+      );
+    }
+    if (res.pending) {
+      return cancelFail(
+        targetId,
+        'pending',
+        `Job "${res.pending}" has changes waiting for a decision — accept or reject them first.`
       );
     }
     for (const v of res.removed) {

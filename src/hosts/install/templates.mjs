@@ -11,8 +11,6 @@ export const SIDECAR_SERVER_PATH = path.join(
   'sidecar-server.mjs'
 );
 
-export const MOUNTABLE_TARGET_IDS = listActiveTargetIds();
-
 const TARGET_DOCS = {
   codex: {
     title: 'OpenAI Codex (`codex`)',
@@ -65,6 +63,17 @@ const TARGET_DOCS = {
       'verification, second-opinion debugging, or scoped implementation tasks to Grok Build CLI.',
   },
 };
+
+// Targets that get their own host skill; acpx is a bridge to many agents, not one of them.
+export const MOUNTABLE_TARGET_IDS = listActiveTargetIds().filter((id) => TARGET_DOCS[id]);
+
+const isolationRules = (diff, accept, reject) =>
+  `- **Isolated changes:** a writable job works in its own git worktree, so nothing changes in ` +
+  `the workspace yet. When the report ends with \`[cospan isolated changes]\`, inspect them ` +
+  `with ${diff}, tell the user what changed, and only after they agree apply them with ` +
+  `${accept} or drop them with ${reject}. Never run tests or continue as if the changes were ` +
+  `already applied.\n` +
+  `- Readonly jobs read a snapshot taken at dispatch, so later edits do not reach them.\n`;
 
 function renderAgyTargetExtraSection(targetId) {
   if (targetId === 'codex') {
@@ -246,6 +255,14 @@ export function renderAgyHostTargetSkill({ targetId, cospanBin, platform = proce
     `writable).\n\n` +
     renderAgyLaunchAndWaitSections(targetId, cmd, doc, useInlineWait) +
     `## 3. Multi-Turn Continuation & Result Discipline\n\n` +
+    isolationRules(
+      `\`${cmd} diff <job-id>\``,
+      `\`${cmd} accept <job-id>\``,
+      `\`${cmd} reject <job-id>\``
+    ) +
+    `- **Second opinion on the current change:** \`${cmd} review --by <target>[,<target>] ` +
+    `--wait\` gives every reviewer the same code snapshot and merges their findings. Record the ` +
+    `user's verdicts with \`review accept|reject <review-id> <finding...>\`.\n` +
     `- **Follow up in the exact same ${targetId} session:**\n` +
     `  \`\`\`bash\n` +
     `  ${cmd} continue --id <job-id>${waitFlag} --prompt "<delta follow-up instructions>"\n` +
@@ -416,7 +433,13 @@ export function renderCodexHostTargetSkill({ targetId, cospanBin }) {
     `   - Never mask a failed or incomplete delegation with a silent host-side ` +
     `substitute—surface the delegation failure first.\n` +
     `   - When \`readonly: true\` was used for a review, present the findings before ` +
-    `auto-applying controversial edits if the user only asked for a review.\n\n` +
+    `auto-applying controversial edits if the user only asked for a review.\n` +
+    isolationRules('`cospan_diff`', '`cospan_decide`', '`cospan_decide`').replace(
+      /^- /gmu,
+      '   - '
+    ) +
+    `   - For a second opinion on the current change, prefer \`cospan_review\` over a free-form ` +
+    `readonly job: several models read one code snapshot and their findings come back merged.\n\n` +
     `## 2. CLI Fallback (only if \`cospan\` MCP server is unavailable)\n\n` +
     `Run unsandboxed in your workspace directory:\n` +
     `\`\`\`bash\n${cmd} send --to ${targetId} [--readonly] --prompt "<task>"\n` +

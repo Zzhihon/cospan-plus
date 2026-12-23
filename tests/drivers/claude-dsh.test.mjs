@@ -13,8 +13,8 @@ import { rmTree } from '../helpers/windows.mjs';
 
 const { agy: FAKE_AGY, codex: FAKE_CODEX, claude: FAKE_CLAUDE, dsh: FAKE_DSH } = FAKE_FILES;
 
-test('active target registry exposes full 5-harness quintet', () => {
-  assert.deepEqual(listActiveTargetIds(), ['agy', 'codex', 'claude', 'dsh', 'grok']);
+test('active target registry exposes the 5 harnesses and the acpx bridge', () => {
+  assert.deepEqual(listActiveTargetIds(), ['agy', 'codex', 'claude', 'dsh', 'grok', 'acpx']);
 });
 
 test('claude model/effort resolution and 4-quadrant permission/readonly flags', () => {

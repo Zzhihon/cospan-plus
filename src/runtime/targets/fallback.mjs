@@ -3,10 +3,15 @@ import path from 'node:path';
 import { isExecutableFile, resolveTargetBinary, targetEnvVar } from './registry.mjs';
 
 const FALLBACK_NETWORK_RE =
-  /\b(econnrefused|econnreset|etimedout|enotfound|enetunreach|ehostunreach|eai_again|epipe|502|503|504)\b|proxy|tunnel|fetch failed|socket hang up|tls|ssl|cert|network error|connection (?:refused|reset|closed|failed)|专用链路|专用代理|出口与预期不一致|无法经专用链路/i;
+  /\b(econnrefused|econnreset|etimedout|enotfound|enetunreach|ehostunreach|eai_again|epipe|502|503|504)\b|proxy|tunnel|fetch failed|socket hang up|service unavailable|bad gateway|gateway time-?out|unexpected eof|tls|ssl|cert|network error|connection (?:refused|reset|closed|failed)|专用链路|专用代理|出口与预期不一致|无法经专用链路/i;
 
 const FALLBACK_AUTH_QUOTA_RE =
-  /\b(401|403|429)\b|unauthoriz|forbidden|authentication|not logged in|login required|oauth|token expired|invalid.?api.?key|quota|rate.?limit|overloaded|exhausted|capacity|resource_exhausted|credit balance|account.*(suspend|ban|disabl|restrict)/i;
+  /\b(401|403|429)\b|unauthoriz|forbidden|authentication|not logged in|login required|oauth|token expired|invalid.?api.?key|quota|usage limit|payment is past due|rate.?limit|overloaded|exhausted|capacity|resource_exhausted|credit balance|account.*(suspend|ban|disabl|restrict)/i;
+
+// Failures that usually clear within seconds (e.g. a local proxy refusing one CONNECT).
+const TRANSIENT_STARTUP_RE =
+  /\b(502|503|504|econnreset|etimedout|eai_again)\b|service unavailable|bad gateway|gateway time-?out|unexpected eof|tls handshake timeout|socket hang up/i;
+const STARTUP_RETRY_DELAYS_MS = [2000, 6000];
 
 function expandHomePath(rawPath) {
   const s = String(rawPath || '').trim();
@@ -29,8 +34,8 @@ export function normalizeChannelEntry(entry, index = 0) {
     entry.env && typeof entry.env === 'object' && !Array.isArray(entry.env)
       ? Object.fromEntries(
           Object.entries(entry.env)
-            .filter(([k, v]) => typeof k === 'string' && k && v !== undefined && v !== null)
-            .map(([k, v]) => [k, String(v)])
+            .filter(([k, v]) => k && v !== undefined)
+            .map(([k, v]) => [k, v === null ? null : String(v)])
         )
       : null;
   return { name, binary, argsPrefix, ...(env ? { env } : {}) };
@@ -72,14 +77,10 @@ export function pickFirstRunnableChannel(channels) {
   return null;
 }
 
-export function classifyFallbackReason(error) {
-  if (!error) return null;
-  const reason = error.reason || '';
-  if (reason === 'canceled' || reason === 'hard_timeout' || reason === 'response_timeout') {
-    return null;
-  }
-  if (reason === 'launch_error') return 'launch_error';
-  const haystack = [
+const NON_RETRYABLE_REASONS = new Set(['canceled', 'hard_timeout', 'response_timeout']);
+
+function failureText(error) {
+  return [
     error.message || '',
     error.diagnosticText || '',
     error.native?.stream_error || '',
@@ -89,6 +90,14 @@ export function classifyFallbackReason(error) {
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+export function classifyFallbackReason(error) {
+  if (!error) return null;
+  const reason = error.reason || '';
+  if (NON_RETRYABLE_REASONS.has(reason)) return null;
+  if (reason === 'launch_error') return 'launch_error';
+  const haystack = failureText(error);
 
   if (FALLBACK_NETWORK_RE.test(haystack)) return 'network_or_proxy_error';
   if (FALLBACK_AUTH_QUOTA_RE.test(haystack)) return 'auth_or_quota_error';
@@ -108,6 +117,29 @@ export function shouldFallbackOnFailure({
   }
   const category = classifyFallbackReason(error);
   return { fallback: Boolean(category), category };
+}
+
+/**
+ * Delay before retrying the same channel, or null when the failure must not be retried.
+ * Only startup failures qualify: once the agent used a tool or changed a file, a rerun could
+ * repeat side effects.
+ */
+export function startupRetryDelayMs({
+  error,
+  attempt,
+  workspaceMutated = false,
+  hadToolActivity = false,
+  aborted = false,
+}) {
+  if (!error || aborted || workspaceMutated || hadToolActivity) return null;
+  if (NON_RETRYABLE_REASONS.has(error.reason || '') || attempt >= STARTUP_RETRY_DELAYS_MS.length) {
+    return null;
+  }
+  if (!TRANSIENT_STARTUP_RE.test(failureText(error))) return null;
+  const override = Number(process.env.COSPAN_STARTUP_RETRY_MS);
+  return process.env.COSPAN_STARTUP_RETRY_MS && override >= 0
+    ? override
+    : STARTUP_RETRY_DELAYS_MS[attempt];
 }
 
 export function shortFailureSummary(error) {

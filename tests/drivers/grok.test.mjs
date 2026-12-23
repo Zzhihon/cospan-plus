@@ -388,7 +388,7 @@ test('grok offline runtime handles ask, send->wait->continue, unauth, and error 
     assert.match(askUnauth.stderr, /Not logged in/);
 
     const sendRes = runCospan(
-      ['send', '--to', 'grok', '--readonly', '--json', '--prompt', 'Inspect src'],
+      ['send', '--to', 'grok', '--readonly', '--restricted', '--json', '--prompt', 'Inspect src'],
       { cwd: repo, env: { FAKE_GROK_TOUCH_FILE: 'note.txt' } }
     );
     assert.equal(sendRes.code, 0, sendRes.stderr);

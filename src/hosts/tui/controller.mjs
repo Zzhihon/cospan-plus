@@ -3,7 +3,17 @@ import { hitTestBoard } from './render.mjs';
 
 export { parseInputEvents, parseKeyInput } from './input.mjs';
 
-export const BOARD_FILTERS = ['all', 'running', 'claude', 'codex', 'agy', 'dsh', 'grok', 'flow'];
+export const BOARD_FILTERS = [
+  'all',
+  'running',
+  'claude',
+  'codex',
+  'agy',
+  'dsh',
+  'grok',
+  'acpx',
+  'flow',
+];
 export const BOARD_TABS = ['overview', 'result', 'log'];
 
 export function filterBoardJobs(jobs, filter) {

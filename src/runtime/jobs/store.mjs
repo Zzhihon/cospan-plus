@@ -110,6 +110,7 @@ export function unlinkJobArtifacts(old) {
     old.result_file ? `${old.result_file}.status.json` : null,
     old.spec_file ? old.spec_file.replace(/\.spec\.json$/u, '.trace.json') : null,
     old.log_file,
+    old.isolation?.patch_file,
   ];
   for (const f of artifacts) {
     if (!f) continue;
@@ -142,6 +143,8 @@ function pruneOldJobs(jobs) {
   if (!Array.isArray(jobs)) return [];
   const terminal = [];
   for (let i = 0; i < jobs.length; i++) {
+    // A job whose isolated changes await a decision is the only record of that work.
+    if (jobs[i].isolation?.state === 'pending') continue;
     if (liveJobStatus(jobs[i]) !== 'running') {
       terminal.push({
         job: jobs[i],

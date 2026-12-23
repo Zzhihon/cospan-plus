@@ -10,16 +10,16 @@ Delegate bitmap image generation and iterative editing to OpenAI Codex CLI's bui
 
 ## 1. Dispatch & Collection (MCP Hosts: Claude Code / DeepSeek Harness)
 
-- **Writable access required**: Set `readonly: false` (default) so Codex can copy the generated PNG from `$CODEX_HOME/generated_images/<thread_id>/` to your destination path.
+- **Direct writable access required**: Set `readonly: false` (default) and `in_place: true` so Codex can copy the generated PNG from `$CODEX_HOME/generated_images/<thread_id>/` to your destination path.
 - **Reasoning effort**: Pass `effort: "low"` (or `"medium"` at most)—image generation does not benefit from `high`/`xhigh` reasoning overhead.
 - **Dispatch via `cospan_send` + `cospan_wait`**:
-  1. Call `cospan_send` with `{ "cwd": "<workspace>", "to": "codex", "readonly": false, "effort": "low", "timeout": "10m", "prompt": "$imagegen <spec>. Use built-in image_gen without asking for confirmation, copy the final PNG to \"<abs-output-path>\", and report the saved path." }`.
+  1. Call `cospan_send` with `{ "cwd": "<workspace>", "to": "codex", "readonly": false, "in_place": true, "effort": "low", "timeout": "10m", "prompt": "$imagegen <spec>. Use built-in image_gen without asking for confirmation, copy the final PNG to \"<abs-output-path>\", and report the saved path." }`.
   2. Call `cospan_wait` with `{ "cwd": "<workspace>", "id": "<job_id>", "timeout": "10m" }`.
 - **Multi-turn refinement in the same visual thread (`cospan_continue`)**:
   Codex's built-in `image_gen` edit mode operates on images already in the thread. Call `cospan_continue` (`id: "<job_id>"`, `effort: "low"`, delta `prompt` listing invariants + new `<abs-v2-path>`), then `cospan_wait`.
 - **CLI fallback (only if `cospan` MCP is unavailable)**:
   ```bash
-  node "<skill-dir>/../../bin/cospan.mjs" send --to codex --effort low --timeout 10m --prompt '$imagegen <spec>...'
+  node "<skill-dir>/../../bin/cospan.mjs" send --to codex --effort low --in-place --timeout 10m --prompt '$imagegen <spec>...'
   node "<skill-dir>/../../bin/cospan.mjs" wait <job-id> --timeout 10m
   ```
 
