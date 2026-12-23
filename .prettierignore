@@ -6,3 +6,6 @@ package-lock.json
 .codex-plugin/
 .mcp.json
 skills/
+
+# Typings written by `orca plugin types`
+orca/.orca/

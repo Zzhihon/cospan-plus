@@ -23,6 +23,7 @@ const VALUE_FLAGS = new Set([
   '--by',
   '--base',
   '--author',
+  '--status-url',
 ]);
 
 const BOOL_FLAGS = new Set([
@@ -69,6 +70,7 @@ const BOOL_FLAG_ALIASES = {
 const VALUE_FLAG_ALIASES = {
   '--prompt-file': 'promptFile',
   '--job': 'id',
+  '--status-url': 'statusUrl',
 };
 
 function assignBoolFlag(opts, token) {
@@ -216,6 +218,8 @@ export function printHelp() {
     '    independent reviewers read one pinned code snapshot',
     '  cospan review show [<review-id>] | accept|reject <review-id> <finding...>',
     '  cospan review stats [--global]  how often each reviewer was right',
+    '  cospan overview [<project>] [--status-url <url>] [--json]   where every project stands',
+    '  cospan inbox [--json] | dismiss <job-id>   what waits for you, across workspaces',
     '  (acpx runs any ACP agent once: --to acpx --model <agent>[/<model>])',
     '  cospan status [<job-id>]',
     '  cospan board [<workspace>] [--filter <all|running|target>] [--interval <dur>] [--once]',
