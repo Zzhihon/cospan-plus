@@ -30,6 +30,7 @@ const inbox = {
     job('codex-1', 'codex', 'gpt-6.2-sol', '给 webhook 重试加上上限和退避', {
       readonly: false,
       files: ['M src/webhook/retry.ts', 'A src/webhook/retry.test.ts'],
+      outputs: [],
     }),
   ],
   reviews: [

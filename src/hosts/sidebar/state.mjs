@@ -10,8 +10,8 @@ import {
 import { readFlowGraph } from '../../runtime/flow/board-graph.mjs';
 import { diagnosticPacket, readTail } from '../../runtime/jobs/diagnostics.mjs';
 import { settleAbandonedIsolation } from '../../runtime/jobs/isolation.mjs';
+import { hasUnsettledIsolation } from '../../runtime/jobs/workspace-lease.mjs';
 import {
-  hasUnsettledIsolation,
   liveJobStatus,
   loadState,
   pidAlive,

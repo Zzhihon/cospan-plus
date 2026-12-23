@@ -3,6 +3,7 @@ import path from 'node:path';
 import { cospanHomeDir } from '../runtime/targets/config.mjs';
 import { classifyFallbackReason, shortFailureSummary } from '../runtime/targets/fallback.mjs';
 import { liveJobStatus } from '../runtime/jobs/store.mjs';
+import { hasUnsettledIsolation } from '../runtime/jobs/workspace-lease.mjs';
 import { buildReview } from '../runtime/review/review.mjs';
 import { boardSpecMeta } from './sidebar/board-spec.mjs';
 import { trajectoryHeaders } from './sidebar/global-index.mjs';
@@ -53,6 +54,12 @@ function describe({ job, status }) {
 // The same task given again to the same target, as people do instead of `restart`.
 const taskKey = (job) => [job.cwd, job.target, boardSpecMeta(job)?.prompt_preview].join('\0');
 
+// Includes changes that could not be collected, or whose accept was interrupted.
+const awaitsUser = (job) =>
+  job.isolation?.mode === 'worktree' &&
+  job.isolation.state !== 'removing' &&
+  hasUnsettledIsolation(job);
+
 const endedAt = (job) => Date.parse(job.finished_at || job.started_at) || 0;
 
 function describeFailure(entry) {
@@ -90,7 +97,7 @@ function targetHealth(entries) {
 function openReviews(entries) {
   const groups = new Map();
   for (const { job } of entries) {
-    if (!job.review?.id) continue;
+    if (!job.review?.id || job.dismissed) continue;
     groups.set(job.review.id, [...(groups.get(job.review.id) || []), job]);
   }
   const reviews = [];
@@ -127,8 +134,12 @@ export function buildInbox(now = Date.now()) {
   }
   return {
     changes: finished
-      .filter((e) => e.job.isolation?.state === 'pending')
-      .map((e) => ({ ...describe(e), files: e.job.isolation.files })),
+      .filter(({ job }) => awaitsUser(job))
+      .map((e) => ({
+        ...describe(e),
+        files: e.job.isolation.files || [],
+        outputs: e.job.isolation.outputs || [],
+      })),
     reviews: openReviews(entries),
     failures: finished
       .filter(
@@ -137,7 +148,8 @@ export function buildInbox(now = Date.now()) {
           !job.dismissed &&
           !followedUp.has(job.id) &&
           !(solved.get(taskKey(job)) > endedAt(job)) &&
-          job.isolation?.state !== 'pending' &&
+          !awaitsUser(job) &&
+          fs.existsSync(job.cwd) &&
           now - endedAt(job) < FAILURE_WINDOW_MS
       )
       .map(describeFailure),

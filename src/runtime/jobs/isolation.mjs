@@ -11,19 +11,20 @@ import {
   git,
   gitlinks,
   HOOK_STATE_DIRS,
-  ignoredOutputs,
   patchBetween,
-  restoreTree,
   unregisterWorktree,
 } from './git-tree.mjs';
+import { listIgnoredOutputs, moveOutputs } from './ignored-outputs.mjs';
+import { keepPendingCopy, restorePendingCopy } from './pending-copy.mjs';
 import { gitCommonDir } from './repo-family.mjs';
+import { liveJobStatus, loadState, updateState } from './store.mjs';
 import {
-  hasUnsettledIsolation,
-  liveJobStatus,
-  loadState,
-  pidAlive,
-  updateState,
-} from './store.mjs';
+  assertDirectoryFree,
+  assertNothingRunsInside,
+  claimIsolation,
+  jobStillRuns,
+  releaseClaim,
+} from './workspace-lease.mjs';
 
 const COMMIT_IDENTITY = {
   GIT_AUTHOR_NAME: 'cospan',
@@ -31,6 +32,7 @@ const COMMIT_IDENTITY = {
   GIT_COMMITTER_NAME: 'cospan',
   GIT_COMMITTER_EMAIL: 'cospan@localhost',
 };
+const SUBMODULES = 'repository contains submodules or nested repositories';
 
 function isolatedHome() {
   const home = cospanHomeDir();
@@ -49,38 +51,34 @@ function headCommit(root) {
   return r.code === 0 && r.out ? r.out : null;
 }
 
-const inPlace = (reason) => ({ mode: 'in-place', reason });
+const inPlace = (reason, extra = {}) => ({ mode: 'in-place', reason, ...extra });
 
-function inPlaceReason({ root, readonly, config, disabled, isFlow, prior }) {
-  if (disabled) return 'requested';
-  if (config?.isolation === false) return 'disabled in config';
+function planInPlace({ root, readonly, config, disabled, isFlow, prior }) {
+  if (disabled) return inPlace('requested');
   // Writable flow steps build on each other in one workspace; the flow owns that workspace.
-  if (isFlow && !readonly) return 'flow step';
+  if (isFlow && !readonly) return inPlace('flow step');
   // A job started by an isolated job: its directory is private already, and the write guard it
-  // inherits would refuse the git metadata a second level needs.
-  if (insideIsolatedHome(realpathNative(root))) return 'already in an isolated workspace';
+  // inherits would refuse the git metadata a second level needs. Writers take turns there.
+  if (insideIsolatedHome(realpathNative(root))) {
+    return inPlace('already in an isolated workspace', { exclusive: !readonly });
+  }
   // Harness sessions are bound to their directory, so a follow-up stays where it started.
-  if (prior && !prior.isolation?.path) return 'continues an in-place session';
-  if (!headCommit(root)) return 'no git commit to branch from';
+  if (prior) return prior.isolation?.path ? null : inPlace('continues an in-place session');
+  if (config?.isolation === false) return inPlace('disabled in config');
+  if (!headCommit(root)) return inPlace('no git commit to branch from');
   return null;
 }
 
-/** The code to work on, or why it cannot be copied completely. */
+/** The exact code to copy. Failing here must never turn into direct edits of the workspace. */
 function captureWorkspace(root) {
-  let tree;
   try {
-    tree = captureTree(root);
+    return captureTree(root);
   } catch (error) {
-    return { reason: `cannot copy the workspace: ${error.message.split('\n')[0]}` };
+    return die(
+      `cannot copy the workspace for an isolated job: ${error.message}\n` +
+        'Fix that, or rerun with `--in-place` to work directly in the current directory.'
+    );
   }
-  return gitlinks(root, tree).length
-    ? { reason: 'repository contains submodules or nested repositories' }
-    : { tree };
-}
-
-function captureOutputs(isolation) {
-  const { keep, drop } = ignoredOutputs(isolation.path);
-  return { tree: captureTree(isolation.path, { force: keep }), dropped: drop };
 }
 
 function commitBase(root, head, tree) {
@@ -96,8 +94,8 @@ function commitBase(root, head, tree) {
  */
 export function planIsolation(request) {
   const { id, root, cwd, readonly, prior, tree: pinned } = request;
-  const reason = inPlaceReason(request);
-  if (reason) return inPlace(reason);
+  const direct = planInPlace(request);
+  if (direct) return direct;
 
   const slug = path.basename(workspaceTrajectoryDir(root));
   const target = prior?.isolation?.path || path.join(isolatedHome(), slug, id);
@@ -111,14 +109,16 @@ export function planIsolation(request) {
     const { head, tree, base, branch } = holder.isolation;
     const shared = { ...place, head, tree, base, branch, holder: holder.id };
     return readonly
-      ? { ...shared, mode: 'pending-view', view_tree: captureOutputs(shared).tree }
+      ? { ...shared, mode: 'pending-view' }
       : { ...shared, mode: 'worktree', supersedes: holder.id };
   }
 
   const head = headCommit(root);
-  const captured = pinned ? { tree: pinned } : captureWorkspace(root);
-  if (captured.reason) return inPlace(captured.reason);
-  const { tree } = captured;
+  const tree = pinned || captureWorkspace(root);
+  if (gitlinks(root, tree).length) {
+    if (prior) die(`cannot continue this session in its isolated copy: ${SUBMODULES}`);
+    return inPlace(SUBMODULES);
+  }
   if (readonly) return { ...place, mode: 'snapshot', head, tree };
   return {
     ...place,
@@ -127,51 +127,41 @@ export function planIsolation(request) {
     tree,
     base: commitBase(root, head, tree),
     branch: `cospan/${id}`,
-    ...(holder ? { supersedes: holder.id } : {}),
+    // The user deleted the pending copy by hand: nothing is left to continue from.
+    ...(holder ? { supersedes: holder.id, lost_branch: holder.isolation.branch } : {}),
   };
-}
-
-function assertDirectoryFree(jobs, isolation, selfId) {
-  for (const j of jobs) {
-    if (j.id === selfId || j.isolation?.path !== isolation.path) continue;
-    if (liveJobStatus(j) === 'running') {
-      die(`job ${j.id} is still using this session's workspace; wait for it or cancel it`);
-    }
-    const expected = j.id === isolation.holder || j.id === isolation.supersedes;
-    if (!expected && hasUnsettledIsolation(j)) {
-      die(
-        `job ${j.id} still has changes in ${isolation.path}; ` +
-          `run \`cospan diff ${j.id}\`, then accept or reject them first`
-      );
-    }
-  }
 }
 
 /** Record a job and claim its directory under one lock, so two jobs never share or delete it. */
 export function reserveJob(record, root) {
   const { isolation } = record;
   updateState((state) => {
+    if (isolation?.exclusive) {
+      const other = state.jobs.find((j) => j.isolation?.exclusive && jobStillRuns(j));
+      if (other) die(`job ${other.id} is already changing files here; wait for it first`);
+    }
     if (isolation?.path) {
-      assertDirectoryFree(state.jobs, isolation, record.id);
-      const holder = state.jobs.find((j) => j.id === isolation.holder);
-      if (isolation.holder && holder?.isolation.state !== 'pending') {
-        die(`the changes of ${isolation.holder} were decided meanwhile; send this again`);
+      const expected = isolation.holder || isolation.supersedes;
+      assertDirectoryFree(state.jobs, isolation, record.id, expected);
+      const holder = expected && state.jobs.find((j) => j.id === expected);
+      if (expected && holder?.isolation.state !== 'pending') {
+        die(`the changes of ${expected} were decided meanwhile; send this again`);
       }
     }
     state.jobs.push(record);
   }, root);
 }
 
-function removeWorktree(root, isolation) {
-  if (!insideIsolatedHome(isolation.path)) {
-    throw new Error(`refusing to remove a directory outside ${isolatedHome()}: ${isolation.path}`);
+function removeWorktree(root, { path: directory, branch }) {
+  if (!insideIsolatedHome(directory)) {
+    throw new Error(`refusing to remove a directory outside ${isolatedHome()}: ${directory}`);
   }
-  unregisterWorktree(root, isolation.path);
-  fs.rmSync(isolation.path, { recursive: true, force: true });
+  unregisterWorktree(root, directory);
+  fs.rmSync(directory, { recursive: true, force: true });
   try {
-    fs.rmdirSync(path.dirname(isolation.path)); // only succeeds once no other job uses it
+    fs.rmdirSync(path.dirname(directory)); // only succeeds once no other job uses it
   } catch {}
-  if (isolation.branch) sh('git', ['branch', '-D', isolation.branch], { cwd: root });
+  if (branch) sh('git', ['branch', '-D', branch], { cwd: root });
 }
 
 // Reviewers often need installed packages to resolve types; the write guard keeps them intact.
@@ -185,25 +175,31 @@ function linkInstalledPackages(root, isolation) {
   } catch {}
 }
 
+function createDirectory(root, isolation) {
+  // Only a settled leftover, or the registration of a directory deleted by hand, can be here:
+  // `reserveJob` refuses a directory that is still in use.
+  removeWorktree(root, { path: isolation.path, branch: isolation.lost_branch });
+  fs.mkdirSync(path.dirname(isolation.path), { recursive: true });
+  if (isolation.mode === 'worktree') {
+    const add = ['worktree', 'add', '-q', '-b', isolation.branch];
+    git(root, [...add, isolation.path, isolation.base]);
+    return;
+  }
+  const add = ['worktree', 'add', '-q', '--detach', '--no-checkout'];
+  git(root, [...add, isolation.path, isolation.head]);
+  git(isolation.path, ['read-tree', isolation.tree]);
+  git(isolation.path, ['checkout-index', '-a', '-f', '-q']);
+  // Point the index back at HEAD so uncommitted work shows up in `git status` and `git diff`.
+  git(isolation.path, ['read-tree', isolation.head]);
+  linkInstalledPackages(root, isolation);
+}
+
 /** Create the planned directory. Throws rather than silently running in the caller's workspace. */
 export function materializeIsolation(root, isolation) {
-  if (!isolation?.path || isolation.holder) return;
+  if (!isolation?.path) return;
   try {
-    // Only a settled leftover can be here: `reserveJob` refuses a directory still in use.
-    if (fs.existsSync(isolation.path)) removeWorktree(root, isolation);
-    fs.mkdirSync(path.dirname(isolation.path), { recursive: true });
-    if (isolation.mode === 'worktree') {
-      const add = ['worktree', 'add', '-q', '-b', isolation.branch];
-      git(root, [...add, isolation.path, isolation.base]);
-    } else {
-      const add = ['worktree', 'add', '-q', '--detach', '--no-checkout'];
-      git(root, [...add, isolation.path, isolation.head]);
-      git(isolation.path, ['read-tree', isolation.tree]);
-      git(isolation.path, ['checkout-index', '-a', '-f', '-q']);
-      // Point the index back at HEAD so uncommitted work shows up in `git status` and `git diff`.
-      git(isolation.path, ['read-tree', isolation.head]);
-      linkInstalledPackages(root, isolation);
-    }
+    if (isolation.mode === 'pending-view') keepPendingCopy(isolation);
+    else if (!isolation.holder) createDirectory(root, isolation);
     fs.mkdirSync(isolation.exec_cwd, { recursive: true });
   } catch (error) {
     throw Object.assign(
@@ -226,15 +222,17 @@ function worktreeGitPaths(isolation, common) {
   ];
 }
 
-/** Directories the target must not write to, and the reason when the OS cannot enforce it. */
+/**
+ * Directories the target must not write to, and the reason when the OS cannot enforce it. The
+ * isolated directory itself stays writable even for readonly jobs: it is discarded or put back
+ * anyway, and harness hooks that keep state in the working directory can otherwise fail forever
+ * and stop the agent from finishing.
+ */
 export function writeGuardPlan({ root, isolation, readonly, permissions }) {
   const isolated = Boolean(isolation?.path);
   if (!readonly && !isolated) return null;
   const common = gitCommonDir(root);
   const denyRoots = common ? [root, common] : [root];
-  // A snapshot itself stays writable: it is discarded anyway, and harness hooks that keep state
-  // in the working directory can otherwise fail forever and stop the agent from finishing.
-  if (isolation?.mode === 'pending-view') denyRoots.push(isolation.path);
   const allowRoots = [];
   if (!readonly) allowRoots.push(...worktreeGitPaths(isolation, common));
   if (!isolated) allowRoots.push(...HOOK_STATE_DIRS.map((dir) => path.join(root, dir)));
@@ -242,77 +240,84 @@ export function writeGuardPlan({ root, isolation, readonly, permissions }) {
   return { denyRoots, allowRoots, unavailable };
 }
 
-function settleView(isolation) {
-  const changed = captureOutputs(isolation).tree !== isolation.view_tree;
-  if (changed) restoreTree(isolation.path, isolation.view_tree, isolation.base);
-  return { state: 'released', restored: changed };
-}
-
-function settleWorktree(root, isolation) {
-  const { tree, dropped } = captureOutputs(isolation);
-  const files = changedFiles(isolation.path, isolation.base, tree);
-  if (!files.length) {
-    removeWorktree(root, isolation);
-    return { state: 'released', files, dropped };
-  }
-  return {
-    state: 'pending',
-    result_tree: tree,
-    files,
-    dropped,
-    nested: gitlinks(isolation.path, tree),
-  };
-}
-
 function settleDirectory(root, isolation) {
-  if (!fs.existsSync(isolation.path)) return { state: 'released' };
-  if (isolation.mode === 'pending-view') return settleView(isolation);
-  if (isolation.mode === 'worktree') return settleWorktree(root, isolation);
+  if (isolation.mode === 'pending-view') {
+    restorePendingCopy(isolation);
+    return { state: 'released' };
+  }
+  if (isolation.mode === 'worktree' && fs.existsSync(isolation.path)) {
+    const tree = captureTree(isolation.path);
+    const files = changedFiles(isolation.path, isolation.base, tree);
+    const outputs = listIgnoredOutputs(isolation.path);
+    if (files.length || outputs.length) {
+      const nested = gitlinks(isolation.path, tree);
+      return { state: 'pending', result_tree: tree, files, outputs, nested };
+    }
+  }
   removeWorktree(root, isolation);
-  return { state: 'released' };
+  return { state: 'released', files: [] };
 }
 
 /**
  * Close a job's workspace: drop snapshots and untouched worktrees, keep changed worktrees for
- * the user to accept or reject. Safe to call twice.
+ * the user to accept or reject. Safe to call twice and from several processes.
  */
 export function settleIsolation(jobId, root) {
-  const job = (loadState(root).jobs || []).find((j) => j.id === jobId);
-  const isolation = job?.isolation;
-  if (!isolation?.path || isolation.state !== 'active') return isolation || null;
-  const next = settleDirectory(root, isolation);
-  updateState((state) => {
-    for (const j of state.jobs) {
-      if (j.id === jobId) j.isolation = { ...j.isolation, ...next };
-      else if (j.id === isolation.supersedes) j.isolation.state = 'superseded';
-    }
-  }, root);
+  const isolation = claimIsolation(jobId, root, { from: ['active'], to: 'settling' });
+  if (!isolation) return loadState(root).jobs?.find((j) => j.id === jobId)?.isolation || null;
+  let next;
+  try {
+    assertNothingRunsInside(isolation.path);
+    next = settleDirectory(root, isolation);
+  } catch (error) {
+    releaseClaim(jobId, root, 'settling', { state: 'active' });
+    throw error;
+  }
+  releaseClaim(jobId, root, 'settling', next, isolation.supersedes);
   return { ...isolation, ...next };
 }
 
-/** Recover workspaces whose worker was killed before it could settle them. */
+/** Delete the directory of a decided change. An interrupted deletion is finished later. */
+function finishRemoval(jobId, root, isolation) {
+  removeWorktree(root, isolation);
+  releaseClaim(jobId, root, 'removing', { state: isolation.decision });
+}
+
+/** Recover workspaces whose worker, or whose accept or reject, was killed half-way. */
 export function settleAbandonedIsolation(root) {
   for (const job of loadState(root).jobs || []) {
-    // A live worker settles its own workspace, even after it recorded a final status.
-    if (job.isolation?.state !== 'active' || pidAlive(job.pid)) continue;
+    const state = job.isolation?.state;
+    if (!['active', 'settling', 'removing'].includes(state) || jobStillRuns(job)) continue;
     try {
-      settleIsolation(job.id, root);
+      if (state !== 'removing') settleIsolation(job.id, root);
+      else {
+        const claimed = claimIsolation(job.id, root, { from: [], to: 'removing' });
+        if (claimed) finishRemoval(job.id, root, claimed);
+      }
     } catch (error) {
       process.stderr.write(`cospan warning: could not settle ${job.id}: ${error.message}\n`);
     }
   }
 }
 
-const awaitsDecision = ({ state, resolver_pid: pid }) =>
-  state === 'pending' || (state === 'resolving' && !pidAlive(pid));
+function explainNothingToDecide(job, isolation) {
+  if (!isolation?.path) return 'it ran in place';
+  if (['settling', 'resolving'].includes(isolation.state)) return 'another command is handling it';
+  return `its changes are ${isolation.decision || isolation.state}`;
+}
 
-/** Finished-but-unsettled jobs count as pending so a crash never strands their changes. */
 export function requirePendingIsolation(job, root) {
   if (liveJobStatus(job) === 'running') die(`job ${job.id} is still running`);
-  const isolation =
-    job.isolation?.state === 'active' ? settleIsolation(job.id, root) : job.isolation;
-  if (isolation?.mode !== 'worktree' || !awaitsDecision(isolation)) {
-    const why = isolation?.state ? `its changes are ${isolation.state}` : 'it ran in place';
+  if (jobStillRuns(job)) {
+    die(`the worker of ${job.id} died but its agent still runs (pid ${job.target_pid})`);
+  }
+  settleAbandonedIsolation(root);
+  const current = loadState(root).jobs.find((j) => j.id === job.id)?.isolation;
+  // A job that could not be settled reports why, instead of counting as decided.
+  const isolation = current?.state === 'active' ? settleIsolation(job.id, root) : current;
+  const open = ['pending', 'resolving'].includes(isolation?.state);
+  if (isolation?.mode !== 'worktree' || !open) {
+    const why = explainNothingToDecide(job, isolation);
     die(`job ${job.id} has no isolated changes to act on (${why})`);
   }
   if (!fs.existsSync(isolation.path)) die(`isolated workspace is missing: ${isolation.path}`);
@@ -320,32 +325,15 @@ export function requirePendingIsolation(job, root) {
 }
 
 export function isolatedPatch(isolation) {
-  return patchBetween(isolation.path, isolation.base, captureOutputs(isolation).tree);
+  return patchBetween(isolation.path, isolation.base, captureTree(isolation.path));
 }
 
 export function isolatedStat(isolation) {
-  return diffStat(isolation.path, isolation.base, captureOutputs(isolation).tree);
-}
-
-function claimDecision(job, root) {
-  updateState((state) => {
-    const j = state.jobs.find((x) => x.id === job.id);
-    assertDirectoryFree(state.jobs, { ...j.isolation, holder: null, supersedes: null }, job.id);
-    if (!awaitsDecision(j.isolation)) die(`the changes of ${job.id} are ${j.isolation.state}`);
-    j.isolation = { ...j.isolation, state: 'resolving', resolver_pid: process.pid };
-  }, root);
-}
-
-function recordDecision(job, root, fields) {
-  updateState((state) => {
-    const j = state.jobs.find((x) => x.id === job.id);
-    j.isolation = { ...j.isolation, ...fields };
-    delete j.isolation.resolver_pid;
-  }, root);
+  return diffStat(isolation.path, isolation.base, captureTree(isolation.path));
 }
 
 function assertComplete(job, isolation) {
-  const nested = gitlinks(isolation.path, captureOutputs(isolation).tree);
+  const nested = gitlinks(isolation.path, captureTree(isolation.path));
   if (!nested.length) return;
   die(
     `${job.id} created git repositories of its own (${nested.join(', ')}), which a patch cannot ` +
@@ -353,32 +341,62 @@ function assertComplete(job, isolation) {
   );
 }
 
+function applyPatch(job, root, patchFile) {
+  if (fs.statSync(patchFile).size === 0) return; // only ignored files were written
+  const r = sh('git', ['apply', '-p1', '--whitespace=nowarn', patchFile], { cwd: root });
+  if (r.code === 0) return;
+  die(
+    `the changes of ${job.id} conflict with your current files; nothing was applied.\n` +
+      `${r.err}\nThe isolated copy is kept at ${job.isolation.path}`
+  );
+}
+
+/** Ignored files are not in the patch: copy in what is new, never replace the user's own. */
+function placeOutputs(root, outputsDir, outputs, decision) {
+  if (decision !== 'accepted' || !outputs.length) return { moved: [], kept: outputs };
+  try {
+    return moveOutputs(outputsDir, root, outputs);
+  } catch (error) {
+    process.stderr.write(`cospan warning: ${error.message}\n`);
+    return { moved: [], kept: outputs };
+  }
+}
+
 /**
- * Apply or drop a job's isolated changes. The patch is saved beside the job first, so a rejected
- * change can still be recovered. Accepting edits files only: nothing is staged or committed.
+ * Apply or drop a job's isolated changes. The patch and ignored files are saved beside the job
+ * first, so a rejected change can still be recovered. Accepting edits files only: nothing is
+ * staged or committed.
  */
 export function resolveIsolation(job, root, decision) {
-  const isolation = requirePendingIsolation(job, root);
-  claimDecision(job, root);
+  requirePendingIsolation(job, root);
+  const isolation = claimIsolation(job.id, root, {
+    from: ['pending'],
+    to: 'resolving',
+    check: (jobs, own) => assertDirectoryFree(jobs, own.isolation, job.id),
+  });
+  if (!isolation) die(`another command is already handling the changes of ${job.id}`);
   const patchFile = job.result_file.replace(/\.result\.md$/u, '.patch');
+  const outputsDir = job.result_file.replace(/\.result\.md$/u, '.files');
+  const outputs = isolation.outputs || [];
   try {
+    assertNothingRunsInside(isolation.path);
     assertComplete(job, isolation);
     fs.writeFileSync(patchFile, isolatedPatch(isolation));
-    if (decision === 'accepted') {
-      const r = sh('git', ['apply', '-p1', '--whitespace=nowarn', patchFile], { cwd: root });
-      if (r.code !== 0) {
-        die(
-          `the changes of ${job.id} conflict with your current files; nothing was applied.\n` +
-            `${r.err}\nThe isolated copy is kept at ${isolation.path}`
-        );
-      }
-    }
+    moveOutputs(isolation.path, outputsDir, outputs);
+    if (decision === 'accepted') applyPatch(job, root, patchFile);
   } catch (error) {
-    recordDecision(job, root, { state: 'pending' });
+    moveOutputs(outputsDir, isolation.path, outputs);
+    releaseClaim(job.id, root, 'resolving', { state: 'pending' });
     throw error;
   }
+  const decided = { state: 'removing', decision, patch_file: patchFile };
   // Recorded before the cleanup: a failed cleanup must not offer the same change again.
-  recordDecision(job, root, { state: decision, patch_file: patchFile });
-  removeWorktree(root, isolation);
-  return { patchFile, files: isolation.files || [] };
+  releaseClaim(job.id, root, 'resolving', decided);
+  const { moved, kept } = placeOutputs(root, outputsDir, outputs, decision);
+  try {
+    finishRemoval(job.id, root, { ...isolation, ...decided });
+  } catch (error) {
+    process.stderr.write(`cospan warning: could not delete ${isolation.path}: ${error.message}\n`);
+  }
+  return { patchFile, files: isolation.files || [], outputs: moved, kept, outputsDir };
 }

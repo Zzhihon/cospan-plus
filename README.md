@@ -106,11 +106,11 @@ cospan review stats                       # how often each reviewer was right, p
 
 ## Isolation
 
-| Job                | Where it runs                                   | What reaches your workspace                                                                                            |
-| :----------------- | :---------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
-| `--readonly`       | A throwaway snapshot taken at dispatch          | Nothing                                                                                                                |
-| Writable (default) | Its own git worktree, uncommitted work included | Nothing until `cospan accept <id>`; it edits files without staging or committing. `cospan reject <id>` keeps the patch |
-| `--in-place`       | Your workspace                                  | Everything, immediately                                                                                                |
+| Job                | Where it runs                                   | What reaches your workspace                                                                                                                                                   |
+| :----------------- | :---------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--readonly`       | A throwaway snapshot taken at dispatch          | Nothing                                                                                                                                                                       |
+| Writable (default) | Its own git worktree, uncommitted work included | Nothing until `cospan accept <id>`; it edits files without staging or committing, and never replaces a file git ignores. `cospan reject <id>` keeps the patch and those files |
+| `--in-place`       | Your workspace                                  | Everything, immediately                                                                                                                                                       |
 
 On macOS the operating system also denies writes to the original workspace, shell commands included. Other systems have the separate directory but no such guard yet. Jobs run in place when the repository has no commit or has submodules; writable flow steps share the flow's workspace. Set `"isolation": false` in `config.json` to turn it off.
 

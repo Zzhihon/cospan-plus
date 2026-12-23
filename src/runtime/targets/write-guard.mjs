@@ -47,15 +47,20 @@ export function writeGuardUnavailableReason({ denyRoots, permissions }) {
   return null;
 }
 
+const PROFILE_VARIABLES = {
+  claude: ['CLAUDE_CONFIG_DIR'],
+  codex: ['CODEX_HOME'],
+  dsh: ['DSH_HOME'],
+  acpx: ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'DSH_HOME'],
+};
+
 /**
  * Whether the guard would block the CLI's own state. Some keep their profile next to their
- * executable, others in a directory named by a `*_CONFIG_DIR` or `*_HOME` variable; when that is
- * inside a protected directory, the CLI has to run without the guard.
+ * executable, others where a variable says; when that is inside a protected directory, the CLI
+ * has to run without the guard.
  */
-export function guardWouldBlockLauncher({ denyRoots }, binary, env = {}) {
-  const profiles = Object.entries(env)
-    .filter(([key, value]) => /_(?:CONFIG_DIR|HOME)$/u.test(key) && path.isAbsolute(value))
-    .map(([, value]) => value);
+export function guardWouldBlockLauncher({ denyRoots }, { target, binary, env }) {
+  const profiles = (PROFILE_VARIABLES[target] || []).map((name) => env[name]).filter(Boolean);
   const roots = denyRoots.map(canonical);
   return [binary, ...profiles].some((p) => roots.some((root) => contains(root, canonical(p))));
 }

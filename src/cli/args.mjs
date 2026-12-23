@@ -219,7 +219,7 @@ export function printHelp() {
     '  cospan review show [<review-id>] | accept|reject <review-id> <finding...>',
     '  cospan review stats [--global]  how often each reviewer was right',
     '  cospan overview [<project>] [--status-url <url>] [--json]   where every project stands',
-    '  cospan inbox [--json] | dismiss <job-id>   what waits for you, across workspaces',
+    '  cospan inbox [--json] | dismiss <job-id|review-id>   what waits for you, across workspaces',
     '  (acpx runs any ACP agent once: --to acpx --model <agent>[/<model>])',
     '  cospan status [<job-id>]',
     '  cospan board [<workspace>] [--filter <all|running|target>] [--interval <dur>] [--once]',

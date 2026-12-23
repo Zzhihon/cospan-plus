@@ -10,7 +10,8 @@ export type Job = {
   started_at: string;
   finished_at: string | null;
 };
-export type Change = Job & { files: string[] };
+/** `outputs` are files git ignores, which `files` leaves out. */
+export type Change = Job & { files: string[]; outputs: string[] };
 export type Failure = Job & { message: string; category: string | null; resumable: boolean };
 export type Finding = {
   id: string;

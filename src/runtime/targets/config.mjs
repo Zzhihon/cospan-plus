@@ -304,27 +304,30 @@ export function loadEffectiveConfig({
   return { config: merged, loadedFiles, sources, overrides };
 }
 
-function mergeEnv(env, layer, namesFor) {
+// Proxy variables exist in both cases and tools disagree on which one wins, so a layer that names
+// one case sets both. A layer that names both keeps its exact values.
+function proxyAwareNames(key, layer) {
+  if (!/_proxy$/iu.test(key)) return [key];
+  const names = [key.toLowerCase(), key.toUpperCase()];
+  return names.every((name) => name in layer) ? [key] : names;
+}
+
+function mergeEnv(env, layer) {
   for (const [key, value] of Object.entries(layer || {})) {
-    for (const name of namesFor(key)) {
+    for (const name of proxyAwareNames(key, layer)) {
       if (value === null) delete env[name];
       else if (value !== undefined) env[name] = String(value);
     }
   }
 }
 
-// Proxy variables exist in both cases and tools disagree on which one wins.
-const bothProxyCases = (key) =>
-  /_proxy$/iu.test(key) ? [key.toLowerCase(), key.toUpperCase()] : [key];
-
 /**
  * Environment for a target process: host env, then `defaults.<target>.env` (null unsets a
- * variable, e.g. a proxy meant only for the host), then each later layer, key for key.
+ * variable, e.g. a proxy meant only for the host), then each later layer.
  */
 export function buildTargetEnv(config, targetId, ...layers) {
   const env = { ...process.env };
-  mergeEnv(env, config?.defaults?.[targetId]?.env, bothProxyCases);
-  for (const layer of layers) mergeEnv(env, layer, (key) => [key]);
+  for (const layer of [config?.defaults?.[targetId]?.env, ...layers]) mergeEnv(env, layer);
   env.COSPAN_DEPTH = String(currentDelegationDepth() + 1);
   return env;
 }

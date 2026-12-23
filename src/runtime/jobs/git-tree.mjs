@@ -8,18 +8,9 @@ import { gitCommonDir } from './repo-family.mjs';
 /** Per-project state that harness hooks write even during read-only work. */
 export const HOOK_STATE_DIRS = ['.omx', '.omc'];
 
-// Ignored files anyone can recreate; other ignored files an agent wrote may be its deliverable.
-const REBUILDABLE = new Set([
-  ...HOOK_STATE_DIRS,
-  ...['node_modules', '__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy_cache'],
-  ...['.ruff_cache', '.cache', '.next', '.turbo', 'target', 'dist', 'build', 'out', 'coverage'],
-  '.DS_Store',
-]);
-
-export function git(cwd, args, { env = null, input } = {}) {
+export function git(cwd, args, { env = null } = {}) {
   const r = sh('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
     cwd,
-    ...(input === undefined ? {} : { input }),
     ...(env ? { env: { ...process.env, ...env } } : {}),
   });
   if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${r.err || `exit ${r.code}`}`);
@@ -27,11 +18,10 @@ export function git(cwd, args, { env = null, input } = {}) {
 }
 
 /**
- * Write the working tree (tracked, modified, and untracked files, plus the ignored paths in
- * `force`) as a git tree without touching the index or any ref. The tree id identifies the
- * exact code state.
+ * Write the working tree (tracked, modified, and untracked files; ignored files excluded) as a
+ * git tree without touching the index or any ref. The tree id identifies the exact code state.
  */
-export function captureTree(root, { force = [] } = {}) {
+export function captureTree(root) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cospan-index-'));
   try {
     const index = path.join(tmp, 'index');
@@ -46,11 +36,6 @@ export function captureTree(root, { force = [] } = {}) {
     const env = { GIT_INDEX_FILE: index };
     const hookStateTracked = git(root, ['ls-files', '--', ...HOOK_STATE_DIRS], { env }) !== '';
     git(root, ['add', '-A'], { env });
-    if (force.length) {
-      const fromStdin = ['--pathspec-from-file=-', '--pathspec-file-nul'];
-      const input = force.join('\0');
-      git(root, ['--literal-pathspecs', 'add', '-A', '-f', ...fromStdin], { env, input });
-    }
     if (!hookStateTracked) {
       const untrack = ['rm', '-r', '-f', '-q', '--cached', '--ignore-unmatch', '--'];
       git(root, [...untrack, ...HOOK_STATE_DIRS], { env });
@@ -59,14 +44,6 @@ export function captureTree(root, { force = [] } = {}) {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
-}
-
-/** Ignored paths below `root`: `keep` may be somebody's output, `drop` can be rebuilt. */
-export function ignoredOutputs(root) {
-  const list = ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'];
-  const all = git(root, list).split('\0').filter(Boolean);
-  const rebuildable = (p) => p.endsWith('.pyc') || p.split('/').some((s) => REBUILDABLE.has(s));
-  return { keep: all.filter((p) => !rebuildable(p)), drop: all.filter(rebuildable) };
 }
 
 /** Submodules and nested repositories: git stores only a commit id for them, not their files. */
@@ -97,14 +74,6 @@ export function patchBetween(root, base, tree) {
   });
   if (r.status !== 0) throw new Error(`cannot read isolated changes: ${r.stderr || r.error}`);
   return r.stdout;
-}
-
-/** Put a worktree's files back to `tree`, removing anything added since. */
-export function restoreTree(root, tree, head) {
-  const { keep } = ignoredOutputs(root);
-  git(root, ['read-tree', captureTree(root, { force: keep })]);
-  git(root, ['read-tree', '--reset', '-u', tree]);
-  git(root, ['read-tree', head]);
 }
 
 /** Unregister one worktree and nothing else: `git worktree prune` would also drop others. */

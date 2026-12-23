@@ -2,8 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   computePorcelainDelta,
-  FOOTER_DELTA_HEADER,
-  FOOTER_ISOLATED_HEADER,
   FOOTER_WARNING_HEADER,
   gitBranch,
   gitPorcelain,
@@ -46,6 +44,8 @@ import {
   updateState,
   workspaceStateDir,
 } from './store.mjs';
+import { appendWorkspaceDeltaReport, mapSnapshotPaths } from './job-report.mjs';
+import { finishNestedJobs } from './nested-jobs.mjs';
 import {
   buildJobArtifactPaths,
   resolveJobAttribution,
@@ -187,49 +187,6 @@ function startReservedJob(record, root) {
   return { ...record, pid: child.pid };
 }
 
-// Snapshots are gone once the job ends, so cite the caller's own files instead.
-function mapSnapshotPaths(text, spec) {
-  const { mode, path: isolatedPath } = spec.isolation || {};
-  return mode === 'snapshot' ? text.replaceAll(isolatedPath, spec.root) : text;
-}
-
-function appendWorkspaceDeltaReport(baseDeliverable, spec, delta, initialWarnings, settled) {
-  let deliverable = baseDeliverable;
-  let hasWarnings = initialWarnings;
-  if (settled?.state === 'pending') {
-    const shown = settled.files.slice(0, 50).map((f) => `- ${f}`);
-    const hidden = settled.files.length - shown.length;
-    deliverable +=
-      `\n\n---\n${FOOTER_ISOLATED_HEADER} Not applied to your workspace yet:\n` +
-      `${shown.join('\n')}${hidden > 0 ? `\n- ... (${hidden} more)` : ''}\n` +
-      `Review: cospan diff ${spec.id} | Apply: cospan accept ${spec.id} | ` +
-      `Discard: cospan reject ${spec.id}\n` +
-      (settled.nested?.length
-        ? `Contains git repositories a patch cannot carry: ${settled.nested.join(', ')}\n`
-        : '') +
-      'Applying needs the user to agree first.';
-    return { deliverable, hasWarnings };
-  }
-  if (spec.readonly && delta.length > 0) {
-    hasWarnings = true;
-    deliverable +=
-      `\n\n---\n${FOOTER_WARNING_HEADER} Job ran with --readonly, ` +
-      'but working-tree changes were detected during execution' +
-      `${settled?.mode === 'snapshot' ? ' (discarded with its snapshot)' : ''}` +
-      `${settled?.restored ? ' (undone)' : ''}:\n` +
-      delta.map((d) => `- ${d}`).join('\n');
-  } else if (!spec.readonly && !spec.raw && delta.length > 0) {
-    deliverable +=
-      `\n\n---\n${FOOTER_DELTA_HEADER}\n` +
-      delta
-        .slice(0, 50)
-        .map((d) => `- ${d}`)
-        .join('\n') +
-      (delta.length > 50 ? `\n- ... (${delta.length - 50} more)` : '');
-  }
-  return { deliverable, hasWarnings };
-}
-
 function logCompletion({ spec, driver, started, runResult, channelMeta }) {
   const elapsed = ((Date.now() - started) / 1000).toFixed(1);
   const effortTag = spec.effort ? ` effort=${spec.effort}` : '';
@@ -245,8 +202,12 @@ function logCompletion({ spec, driver, started, runResult, channelMeta }) {
 }
 
 /** A workspace that cannot be settled keeps its files; the agent's answer must survive too. */
-function trySettle(jobId, root) {
+async function trySettle({ jobId, root, spec, started, signal }) {
   try {
+    if (spec.isolation?.path) {
+      const deadline = started + durationToMs(spec.timeout);
+      await finishNestedJobs(spec.isolation.path, { deadline, signal });
+    }
     return { settled: settleIsolation(jobId, root), problem: null };
   } catch (error) {
     const problem =
@@ -256,7 +217,8 @@ function trySettle(jobId, root) {
   }
 }
 
-function finalizeCompletedWorkerJob({
+async function finalizeCompletedWorkerJob({
+  signal,
   jobId,
   spec,
   driver,
@@ -268,7 +230,7 @@ function finalizeCompletedWorkerJob({
 }) {
   const delta = computePorcelainDelta(beforePorcelain, gitPorcelain(execCwd(spec)));
   const reply = mapSnapshotPaths((runResult.payload?.response || '').trimEnd(), spec);
-  const { settled, problem } = trySettle(jobId, root);
+  const { settled, problem } = await trySettle({ jobId, root, spec, started, signal });
   const { deliverable, hasWarnings } = appendWorkspaceDeltaReport(
     problem ? `${reply}\n\n---\n${FOOTER_WARNING_HEADER} ${problem}` : reply,
     spec,
@@ -365,11 +327,11 @@ function buildChannelMeta(ch, fallbackFrom, fallbackReason) {
   };
 }
 
-function guardChannel({ guard, ch, env, directCmd, jobId, root }) {
+function guardChannel({ guard, target, ch, env, directCmd, jobId, root }) {
   if (!guard) return directCmd;
   const off =
     guard.unavailable ||
-    (guardWouldBlockLauncher(guard, ch.binary, env)
+    (guardWouldBlockLauncher(guard, { target, binary: ch.binary, env })
       ? 'the CLI keeps its state in this workspace'
       : '');
   updateJob(jobId, { write_guard: off ? `off (${off})` : 'on' }, root);
@@ -416,7 +378,8 @@ async function runChannelsWithFallback({
 
     const directCmd = buildSpawnCommand(ch.binary, [...(ch.argsPrefix || []), ...inv.args]);
     const env = buildWorkerTargetEnv(spec, config, ch.env || null);
-    const spawnCmd = guardChannel({ guard, ch, env, directCmd, jobId: job.id, root });
+    const { target } = spec;
+    const spawnCmd = guardChannel({ guard, target, ch, env, directCmd, jobId: job.id, root });
     const run = () =>
       runStreaming({
         driver,
@@ -513,7 +476,8 @@ export async function cmdWorker(jobId) {
           native: runResult.native,
         });
       }
-      finalizeCompletedWorkerJob({
+      await finalizeCompletedWorkerJob({
+        signal,
         jobId,
         spec,
         driver,
@@ -525,13 +489,13 @@ export async function cmdWorker(jobId) {
       });
     },
     // Before the failure is recorded, so nobody sees a finished job with an unsettled workspace.
-    onError: async ({ error, spec, root }) => {
+    onError: async ({ error, spec, root, signal }) => {
       if (classifyFallbackReason(error) === 'network_or_proxy_error') {
         const { config } = loadEffectiveConfig({ workspaceRoot: root });
         const cause = await explainProxyRefusal(spec.target, buildWorkerTargetEnv(spec, config));
         if (cause) error.message += `\n${cause}`;
       }
-      const { settled, problem } = trySettle(jobId, root);
+      const { settled, problem } = await trySettle({ jobId, root, spec, started, signal });
       if (problem) error.message += `\n${problem}`;
       if (settled?.state === 'pending') {
         error.message += `\nPartial changes are kept: cospan diff ${jobId}`;

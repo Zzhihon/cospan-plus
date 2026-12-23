@@ -192,7 +192,7 @@ export async function runWorkerLifecycle(
     }
     await run({ job, spec, root, signal: cancelGuard.controller.signal });
   } catch (error) {
-    if (onError) await onError({ error, job, spec, root });
+    if (onError) await onError({ error, job, spec, root, signal: cancelGuard.controller.signal });
     recordWorkerFailure(jobId, error, root);
   } finally {
     if (onFinally) await onFinally({ job, spec, root });

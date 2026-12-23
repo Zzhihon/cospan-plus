@@ -118,6 +118,10 @@ export function unlinkJobArtifacts(old) {
       fs.unlinkSync(f);
     } catch {}
   }
+  if (old.isolation?.patch_file) {
+    const savedOutputs = old.isolation.patch_file.replace(/\.patch$/u, '.files');
+    fs.rmSync(savedOutputs, { recursive: true, force: true });
+  }
   unlinkFlowRosterArtifacts(old);
 }
 
@@ -139,17 +143,15 @@ function terminalCompletedSeq(job) {
   return 0;
 }
 
-/** Whether a job's own directory may still hold work nobody has decided on. */
-export function hasUnsettledIsolation(job) {
-  return ['active', 'pending', 'resolving'].includes(job.isolation?.state);
-}
+// Isolation states that no longer hold work; see workspace-lease.mjs for the others.
+const DECIDED = new Set(['released', 'superseded', 'accepted', 'rejected']);
 
 function pruneOldJobs(jobs) {
   if (!Array.isArray(jobs)) return [];
   const terminal = [];
   for (let i = 0; i < jobs.length; i++) {
     // A job whose isolated changes await a decision is the only record of that work.
-    if (hasUnsettledIsolation(jobs[i])) continue;
+    if (jobs[i].isolation?.state && !DECIDED.has(jobs[i].isolation.state)) continue;
     if (liveJobStatus(jobs[i]) !== 'running') {
       terminal.push({
         job: jobs[i],

@@ -18,6 +18,9 @@ export function cmdDiff(opts) {
   const { job, root } = resolveTargetJob(opts, 'diff');
   const isolation = requirePendingIsolation(job, root);
   process.stdout.write(opts.stat ? `${isolatedStat(isolation)}\n` : isolatedPatch(isolation));
+  if (isolation.outputs?.length) {
+    process.stderr.write(`Also wrote files git ignores: ${isolation.outputs.join(', ')}\n`);
+  }
 }
 
 function decide(opts, command, decision, describe) {
@@ -44,21 +47,25 @@ function decide(opts, command, decision, describe) {
 }
 
 export function cmdAccept(opts) {
-  decide(
-    opts,
-    'accept',
-    'accepted',
-    (job, root, { files }) =>
-      `Applied ${files.length} file(s) from ${job.id} to ${root} (not staged or committed).`
+  decide(opts, 'accept', 'accepted', (job, root, { files, outputs, kept, outputsDir }) =>
+    [
+      `Applied ${files.length} file(s) from ${job.id} to ${root} (not staged or committed).`,
+      outputs.length ? `Copied files git ignores: ${outputs.join(', ')}` : '',
+      kept.length ? `Kept yours; the job's versions are in ${outputsDir}: ${kept.join(', ')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
   );
 }
 
 export function cmdReject(opts) {
-  decide(
-    opts,
-    'reject',
-    'rejected',
-    (job, _root, { patchFile }) =>
-      `Dropped the changes of ${job.id}. Recover with: git apply ${patchFile}`
+  decide(opts, 'reject', 'rejected', (job, _root, { files, patchFile, kept, outputsDir }) =>
+    [
+      `Dropped the changes of ${job.id}.`,
+      files.length ? `Recover with: git apply ${patchFile}` : '',
+      kept.length ? `Files git ignores are kept in ${outputsDir}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
   );
 }

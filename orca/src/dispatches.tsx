@@ -85,7 +85,9 @@ function ChangeCard({ job }: { job: Change }) {
     <Card title={brief(job.title)}>
       <Stack gap="sm">
         <Meta job={job} />
-        <Text size="xs">改了 {job.files.length} 个文件，还没有应用到你的目录</Text>
+        <Text size="xs">
+          改了 {job.files.length + job.outputs.length} 个文件，还没有应用到你的目录
+        </Text>
         <Row gap="xs" wrap>
           <Button size="sm" disabled={waiting} onPress={() => act(job, 'accept')}>
             采纳

@@ -178,18 +178,54 @@ test('an unsettled workspace keeps the answer and the files, and cannot be overw
   assert.equal(fs.readFileSync(path.join(repo, 'sub', 'work.txt'), 'utf8'), 'precious');
 });
 
-test('a report written to an ignored folder is part of the change; build output is not', (t) => {
-  const { base, repo, cospan, run } = setup(t);
-  fs.appendFileSync(path.join(repo, '.gitignore'), 'reports/\ndist/\n');
+test('files git ignores reach the user, never replace theirs, and stay out of git', (t) => {
+  const { base, repo, cospan, run, read } = setup(t);
+  fs.appendFileSync(path.join(repo, '.gitignore'), 'reports/\ndist/\n*.tsbuildinfo\n');
+  fs.writeFileSync(path.join(repo, 'secret.env'), 'mine');
   const bin = fakeAgent(
     base,
-    "for (const d of ['reports', 'dist']) { fs.mkdirSync(d); fs.writeFileSync(d + '/f', d); }"
+    `for (const d of ['reports', 'dist', 'node_modules']) {
+       fs.mkdirSync(d); fs.writeFileSync(d + '/f', d);
+     }
+     fs.writeFileSync('secret.env', 'AGENT-SECRET'); fs.writeFileSync('x.tsbuildinfo', '');
+     fs.writeFileSync('a.txt', 'changed\\n');`
   );
-  const { id, job } = run(['send', '--to', 'claude'], { CLAUDE_BIN: bin });
-  assert.deepEqual(job.isolation.files, ['A reports/f']);
-  assert.deepEqual(job.isolation.dropped, ['dist/']);
-  assert.equal(cospan(['accept', id]).code, 0);
-  assert.ok(fs.existsSync(path.join(repo, 'reports', 'f')));
+  fs.appendFileSync(path.join(repo, '.gitignore'), 'node_modules/\n');
+  const { id, waited, job } = run(['send', '--to', 'claude'], { CLAUDE_BIN: bin });
+  assert.deepEqual(job.isolation.files, ['M a.txt']);
+  assert.deepEqual([...job.isolation.outputs].sort(), ['dist/', 'reports/', 'secret.env']);
+  assert.match(waited.out, /- dist\/ \(ignored by git\)/);
+  assert.doesNotMatch(cospan(['diff', id]).out, /AGENT-SECRET/);
+  assert.equal(git(repo, 'rev-list', '--all', '--objects').includes('secret.env'), false);
+
+  const accepted = cospan(['accept', id]);
+  assert.equal(accepted.code, 0, accepted.err);
+  assert.equal(read('a.txt'), 'changed\n');
+  assert.equal(read('reports/f'), 'reports');
+  assert.equal(read('secret.env'), 'mine');
+  const saved = /versions are in (.+): secret\.env/u.exec(accepted.out)[1];
+  assert.equal(fs.readFileSync(path.join(saved, 'secret.env'), 'utf8'), 'AGENT-SECRET');
+});
+
+test('ignored files alone still wait for a decision, and a refused accept keeps them', (t) => {
+  const { base, repo, cospan, run } = setup(t);
+  fs.appendFileSync(path.join(repo, '.gitignore'), 'dist/\n');
+  const only = fakeAgent(base, "fs.mkdirSync('dist'); fs.writeFileSync('dist/app.js', 'app');");
+  const first = run(['send', '--to', 'claude'], { CLAUDE_BIN: only });
+  assert.equal(first.job.isolation.state, 'pending');
+  assert.equal(cospan(['accept', first.id]).code, 0);
+  assert.ok(fs.existsSync(path.join(repo, 'dist', 'app.js')));
+
+  fs.rmSync(path.join(repo, 'dist'), { recursive: true });
+  const both = fakeAgent(
+    base,
+    "fs.mkdirSync('dist'); fs.writeFileSync('dist/app.js', 'app'); fs.writeFileSync('a.txt', 'x');"
+  );
+  const second = run(['send', '--to', 'claude'], { CLAUDE_BIN: both });
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'edited meanwhile\n');
+  assert.match(cospan(['accept', second.id]).err, /nothing was applied/);
+  assert.ok(fs.existsSync(path.join(second.job.isolation.path, 'dist', 'app.js')));
+  assert.equal(fs.existsSync(path.join(repo, 'dist')), false);
 });
 
 test('deleting a crashed job from the board never strands its changes', posixOnly, async (t) => {
@@ -253,8 +289,13 @@ test("cleaning up leaves the user's own unreachable worktrees registered", (t) =
 
 test('channels keep their exact environment, launcher, and profile access', async (t) => {
   const channel = { HTTPS_PROXY: 'http://a', https_proxy: 'http://b' };
-  const env = buildTargetEnv({ defaults: { claude: {} } }, 'claude', channel);
+  const withDefault = { defaults: { claude: { env: { HTTPS_PROXY: 'http://d' } } } };
+  const env = buildTargetEnv(withDefault, 'claude', channel);
   assert.deepEqual([env.HTTPS_PROXY, env.https_proxy], ['http://a', 'http://b']);
+  const single = buildTargetEnv(withDefault, 'claude', { HTTPS_PROXY: 'http://e' });
+  assert.deepEqual([single.HTTPS_PROXY, single.https_proxy], ['http://e', 'http://e']);
+  const unset = buildTargetEnv(withDefault, 'claude', { HTTPS_PROXY: null });
+  assert.equal('https_proxy' in unset, false);
   const target = { defaults: { agy: { env: { HTTPS_PROXY: 'http://c' } } } };
   assert.equal(buildTargetEnv(target, 'agy').https_proxy, 'http://c');
   assert.equal(
@@ -268,6 +309,12 @@ test('channels keep their exact environment, launcher, and profile access', asyn
   const profile = path.join(repo, 'profile');
   const { job } = run(['send', '--to', 'claude', '--readonly'], { CLAUDE_CONFIG_DIR: profile });
   assert.match(job.write_guard, /^off \(the CLI keeps its state/);
+  // A tool cache in the project is not the CLI's own state.
+  const other = run(['send', '--to', 'claude', '--readonly'], {
+    CARGO_HOME: path.join(repo, '.cargo'),
+    CLAUDE_CONFIG_DIR: '',
+  });
+  assert.equal(other.job.write_guard, 'on');
 });
 
 test('a question is not asked again once the agent has answered anything', (t) => {
