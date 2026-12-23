@@ -28,13 +28,21 @@ export function listIgnoredOutputs(root) {
     .filter((p) => p && !isCache(p));
 }
 
+// Whether anything has this name, a symbolic link to a missing file included.
+const isTaken = (p) => fs.lstatSync(p, { throwIfNoEntry: false }) !== undefined;
+
 function move(from, to) {
   fs.mkdirSync(path.dirname(to), { recursive: true });
   try {
     fs.renameSync(from, to);
   } catch (error) {
     if (error.code !== 'EXDEV') throw error;
-    fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+    // Another volume: copy under a temporary name, so an interrupted copy never looks complete.
+    const partial = `${to}.cospan-partial`;
+    fs.rmSync(partial, { recursive: true, force: true });
+    const exact = { recursive: true, verbatimSymlinks: true, preserveTimestamps: true };
+    fs.cpSync(from, partial, exact);
+    fs.renameSync(partial, to);
     fs.rmSync(from, { recursive: true, force: true });
   }
 }
@@ -44,10 +52,12 @@ export function moveOutputs(from, to, outputs) {
   const moved = [];
   const kept = [];
   for (const output of outputs) {
-    const source = path.join(from, output);
-    if (!fs.existsSync(source)) continue;
-    const target = path.join(to, output);
-    if (fs.existsSync(target)) kept.push(output);
+    // Git marks directories with a trailing slash, which would make lstat follow a link.
+    const name = output.replace(/\/$/u, '');
+    const source = path.join(from, name);
+    if (!isTaken(source)) continue;
+    const target = path.join(to, name);
+    if (isTaken(target)) kept.push(output);
     else {
       move(source, target);
       moved.push(output);

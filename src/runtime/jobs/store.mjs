@@ -120,7 +120,9 @@ export function unlinkJobArtifacts(old) {
   }
   if (old.isolation?.patch_file) {
     const savedOutputs = old.isolation.patch_file.replace(/\.patch$/u, '.files');
-    fs.rmSync(savedOutputs, { recursive: true, force: true });
+    try {
+      fs.rmSync(savedOutputs, { recursive: true, force: true });
+    } catch {}
   }
   unlinkFlowRosterArtifacts(old);
 }

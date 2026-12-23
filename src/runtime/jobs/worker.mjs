@@ -327,11 +327,16 @@ function buildChannelMeta(ch, fallbackFrom, fallbackReason) {
   };
 }
 
-function guardChannel({ guard, target, ch, env, directCmd, jobId, root }) {
+function guardChannel({ guard, spec, ch, env, directCmd, jobId, root }) {
   if (!guard) return directCmd;
   const off =
     guard.unavailable ||
-    (guardWouldBlockLauncher(guard, { target, binary: ch.binary, env })
+    (guardWouldBlockLauncher(guard, {
+      target: spec.target,
+      binary: ch.binary,
+      env,
+      cwd: execCwd(spec),
+    })
       ? 'the CLI keeps its state in this workspace'
       : '');
   updateJob(jobId, { write_guard: off ? `off (${off})` : 'on' }, root);
@@ -378,8 +383,7 @@ async function runChannelsWithFallback({
 
     const directCmd = buildSpawnCommand(ch.binary, [...(ch.argsPrefix || []), ...inv.args]);
     const env = buildWorkerTargetEnv(spec, config, ch.env || null);
-    const { target } = spec;
-    const spawnCmd = guardChannel({ guard, target, ch, env, directCmd, jobId: job.id, root });
+    const spawnCmd = guardChannel({ guard, spec, ch, env, directCmd, jobId: job.id, root });
     const run = () =>
       runStreaming({
         driver,

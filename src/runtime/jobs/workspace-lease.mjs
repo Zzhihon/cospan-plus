@@ -1,6 +1,6 @@
 import { workspaceTrajectoryDir } from '../targets/config.mjs';
 import { die } from './contract.mjs';
-import { isProcessIdentityAlive } from './process-tree.mjs';
+import { isProcessIdentityAlive, processIdentity } from './process-tree.mjs';
 import { liveJobStatus, loadTrajectoryJobs, pidAlive, updateState } from './store.mjs';
 
 /*
@@ -14,15 +14,18 @@ import { liveJobStatus, loadTrajectoryJobs, pidAlive, updateState } from './stor
  * of hands happens under the state lock. All other states no longer own a directory.
  */
 const UNSETTLED = new Set(['active', 'settling', 'pending', 'resolving', 'removing']);
-const STALE_CLAIM_MS = 10 * 60 * 1000;
 
 /** Whether a job's own directory may still hold work, or is about to be deleted. */
 export function hasUnsettledIsolation(job) {
   return UNSETTLED.has(job.isolation?.state);
 }
 
-const claimIsStale = ({ claim_pid: pid, claimed_at: at }) =>
-  !pidAlive(pid) || Date.now() - Date.parse(at) > STALE_CLAIM_MS;
+// A slow step is not an abandoned one: only the end of its process frees a claim.
+const claimIsStale = ({ claim_pid: pid, claim_identity: identity }) =>
+  !isProcessIdentityAlive(pid, identity);
+
+let self = null;
+const ownIdentity = () => (self ||= processIdentity(process.pid));
 
 /** The worker or, when only the worker was killed, the agent it left behind. */
 export function jobStillRuns(job) {
@@ -62,6 +65,7 @@ export function assertDirectoryFree(jobs, isolation, selfId, expectedId = null) 
  * one of the `from` states and nobody abandoned the same step.
  */
 export function claimIsolation(jobId, root, { from, to, check = () => {} }) {
+  const claim = { claim_pid: process.pid, claim_identity: ownIdentity() };
   return updateState((state) => {
     const job = state.jobs.find((j) => j.id === jobId);
     const current = job?.isolation;
@@ -69,7 +73,6 @@ export function claimIsolation(jobId, root, { from, to, check = () => {} }) {
     const abandoned = current.state === to && claimIsStale(current);
     if (!from.includes(current.state) && !abandoned) return null;
     check(state.jobs, job);
-    const claim = { claim_pid: process.pid, claimed_at: new Date().toISOString() };
     job.isolation = { ...current, state: to, ...claim };
     return current;
   }, root);
@@ -83,7 +86,7 @@ export function releaseClaim(jobId, root, step, fields, superseded = null) {
     job.isolation = { ...job.isolation, ...fields };
     if (!['settling', 'resolving', 'removing'].includes(job.isolation.state)) {
       delete job.isolation.claim_pid;
-      delete job.isolation.claimed_at;
+      delete job.isolation.claim_identity;
     }
     const older = superseded && state.jobs.find((j) => j.id === superseded);
     if (older) older.isolation.state = 'superseded';

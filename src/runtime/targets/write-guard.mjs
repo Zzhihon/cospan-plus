@@ -59,8 +59,11 @@ const PROFILE_VARIABLES = {
  * executable, others where a variable says; when that is inside a protected directory, the CLI
  * has to run without the guard.
  */
-export function guardWouldBlockLauncher({ denyRoots }, { target, binary, env }) {
-  const profiles = (PROFILE_VARIABLES[target] || []).map((name) => env[name]).filter(Boolean);
+export function guardWouldBlockLauncher({ denyRoots }, { target, binary, env, cwd }) {
+  const profiles = (PROFILE_VARIABLES[target] || [])
+    .map((name) => env[name])
+    .filter(Boolean)
+    .map((profile) => path.resolve(cwd, profile)); // the CLI reads it from where it runs
   const roots = denyRoots.map(canonical);
   return [binary, ...profiles].some((p) => roots.some((root) => contains(root, canonical(p))));
 }

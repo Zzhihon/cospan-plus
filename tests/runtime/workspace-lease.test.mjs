@@ -3,13 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { fakeAgent, git, setup } from '../helpers/isolation.mjs';
 import { COSPAN_BIN, SRC_DIR } from '../helpers/paths.mjs';
+import { unlinkJobArtifacts } from '../../src/runtime/jobs/store.mjs';
 import { shouldFallbackOnFailure } from '../../src/runtime/targets/fallback.mjs';
+import { guardWouldBlockLauncher } from '../../src/runtime/targets/write-guard.mjs';
 
 const posixOnly = { skip: process.platform === 'win32' };
 const DEAD_PID = 2 ** 22 + 12345; // above every system's limit
-const OLD = '2020-01-01T00:00:00.000Z';
 
 const statusOf = (cospan, id) => JSON.parse(cospan(['status', id]).out);
 
@@ -39,7 +41,7 @@ function rewriteIsolation(home, id, change) {
 test('an accept or cleanup that was killed half-way can be finished, once', (t) => {
   const { repo, home, cospan, run } = setup(t);
   const first = run(['send', '--to', 'claude'], { FAKE_CLAUDE_TOUCH_FILE: 'b.txt' });
-  const crashed = { claim_pid: DEAD_PID, claimed_at: OLD };
+  const crashed = { claim_pid: DEAD_PID };
   rewriteIsolation(home, first.id, (iso) => ({ ...iso, ...crashed, state: 'resolving' }));
   const inbox = JSON.parse(cospan(['inbox', '--json']).out);
   assert.deepEqual(
@@ -60,7 +62,7 @@ test('an accept or cleanup that was killed half-way can be finished, once', (t) 
 test('while another process decides or cleans up, nobody else touches the directory', (t) => {
   const { home, cospan, run } = setup(t);
   const { id, job } = run(['send', '--to', 'claude'], { FAKE_CLAUDE_TOUCH_FILE: 'b.txt' });
-  const mine = { claim_pid: process.pid, claimed_at: new Date().toISOString() };
+  const mine = { claim_pid: process.pid };
   for (const state of ['settling', 'resolving', 'removing']) {
     rewriteIsolation(home, id, (iso) => ({ ...iso, ...mine, state, decision: 'accepted' }));
     assert.equal(cospan(['reject', id]).code, 1, state);
@@ -77,7 +79,8 @@ test('settling at the same time from several processes agrees on one result', as
     ...iso,
     state: 'active',
   }));
-  const module = JSON.stringify(path.join(SRC_DIR, 'runtime', 'jobs', 'isolation.mjs'));
+  const file = path.join(SRC_DIR, 'runtime', 'jobs', 'isolation.mjs');
+  const module = JSON.stringify(pathToFileURL(file).href);
   const code = `const { settleIsolation } = await import(${module});
     const { state } = settleIsolation(${JSON.stringify(id)}, ${JSON.stringify(repo)});
     console.log(state);`;
@@ -224,4 +227,77 @@ test('an account problem reported as output still moves on to the next channel',
     message: "Claude Code can't use your Claude subscription: a payment is past due",
   };
   assert.equal(shouldFallbackOnFailure({ error, hasNextChannel: true }).fallback, true);
+});
+
+test('an accept killed while it copied ignored files delivers them later', (t) => {
+  const { base, repo, home, cospan, run } = setup(t);
+  fs.appendFileSync(path.join(repo, '.gitignore'), 'dist/\nreports/\n');
+  const bin = fakeAgent(
+    base,
+    "for (const d of ['dist', 'reports']) { fs.mkdirSync(d); fs.writeFileSync(d + '/f', d); }"
+  );
+  const { id, job } = run(['send', '--to', 'claude'], { CLAUDE_BIN: bin });
+  const patch = job.result_file.replace('.result.md', '.patch');
+  const saved = patch.replace('.patch', '.files');
+  fs.writeFileSync(patch, '');
+  fs.mkdirSync(saved);
+  // The process died after moving one of the two directories into the workspace.
+  fs.renameSync(path.join(job.isolation.path, 'dist'), path.join(repo, 'dist'));
+  fs.renameSync(path.join(job.isolation.path, 'reports'), path.join(saved, 'reports'));
+  const crashed = { claim_pid: DEAD_PID, state: 'removing', decision: 'accepted' };
+  rewriteIsolation(home, id, (iso) => ({ ...iso, ...crashed, patch_file: patch }));
+
+  run(['send', '--to', 'claude', '--readonly']); // any later dispatch picks it up
+  assert.equal(statusOf(cospan, id).isolation.state, 'accepted');
+  for (const d of ['dist', 'reports']) {
+    assert.equal(fs.readFileSync(path.join(repo, d, 'f'), 'utf8'), d);
+  }
+});
+
+test('ignored files added after the job ended are kept, and older records work', (t) => {
+  const { repo, home, cospan, run } = setup(t);
+  const { id, job } = run(['send', '--to', 'claude'], { FAKE_CLAUDE_TOUCH_FILE: 'b.txt' });
+  fs.writeFileSync(path.join(job.isolation.path, 'secret.env'), 'later');
+  rewriteIsolation(home, id, ({ outputs: _none, ...iso }) => iso);
+  assert.match(cospan(['diff', id]).err, /secret\.env/);
+  assert.equal(cospan(['accept', id]).code, 0);
+  assert.equal(fs.readFileSync(path.join(repo, 'secret.env'), 'utf8'), 'later');
+});
+
+test('symbolic links are moved as links, and one of the user is never replaced', posixOnly, (t) => {
+  const { base, repo, cospan, run } = setup(t);
+  fs.appendFileSync(path.join(repo, '.gitignore'), 'dist/\nlatest\n');
+  fs.symlinkSync('/not/mounted/secret', path.join(repo, 'secret.env'));
+  const bin = fakeAgent(
+    base,
+    `fs.mkdirSync('dist'); fs.writeFileSync('dist/app', 'app');
+     fs.symlinkSync('dist/app', 'latest'); fs.writeFileSync('secret.env', 'agent');`
+  );
+  const { id } = run(['send', '--to', 'claude'], { CLAUDE_BIN: bin });
+  const accepted = cospan(['accept', id]);
+  assert.equal(accepted.code, 0, accepted.err);
+  assert.equal(fs.readlinkSync(path.join(repo, 'latest')), 'dist/app');
+  assert.equal(fs.readFileSync(path.join(repo, 'latest'), 'utf8'), 'app');
+  assert.equal(fs.readlinkSync(path.join(repo, 'secret.env')), '/not/mounted/secret');
+});
+
+test('saved files that cannot be deleted do not block later jobs', posixOnly, (t) => {
+  const { base } = setup(t);
+  const locked = path.join(base, 'x.files', 'inner');
+  fs.mkdirSync(locked, { recursive: true });
+  fs.writeFileSync(path.join(locked, 'f'), '');
+  fs.chmodSync(locked, 0o500);
+  const isolation = { patch_file: path.join(base, 'x.patch') };
+  try {
+    assert.doesNotThrow(() => unlinkJobArtifacts({ id: 'x', isolation }));
+  } finally {
+    fs.chmodSync(locked, 0o700);
+  }
+});
+
+test('a relative profile path is read from where the CLI runs', () => {
+  const plan = { denyRoots: ['/work/repo'] };
+  const launch = { target: 'claude', binary: '/bin/claude', env: { CLAUDE_CONFIG_DIR: 'profile' } };
+  assert.equal(guardWouldBlockLauncher(plan, { ...launch, cwd: '/isolated/copy' }), false);
+  assert.equal(guardWouldBlockLauncher(plan, { ...launch, cwd: '/work/repo' }), true);
 });

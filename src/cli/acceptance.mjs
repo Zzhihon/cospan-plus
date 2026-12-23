@@ -1,4 +1,5 @@
 import { die } from '../runtime/jobs/contract.mjs';
+import { listIgnoredOutputs } from '../runtime/jobs/ignored-outputs.mjs';
 import {
   isolatedPatch,
   isolatedStat,
@@ -18,8 +19,9 @@ export function cmdDiff(opts) {
   const { job, root } = resolveTargetJob(opts, 'diff');
   const isolation = requirePendingIsolation(job, root);
   process.stdout.write(opts.stat ? `${isolatedStat(isolation)}\n` : isolatedPatch(isolation));
-  if (isolation.outputs?.length) {
-    process.stderr.write(`Also wrote files git ignores: ${isolation.outputs.join(', ')}\n`);
+  const outputs = listIgnoredOutputs(isolation.path);
+  if (outputs.length) {
+    process.stderr.write(`Also wrote files git ignores: ${outputs.join(', ')}\n`);
   }
 }
 

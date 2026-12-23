@@ -277,10 +277,25 @@ export function settleIsolation(jobId, root) {
   return { ...isolation, ...next };
 }
 
-/** Delete the directory of a decided change. An interrupted deletion is finished later. */
-function finishRemoval(jobId, root, isolation) {
+const outputsDirOf = (patchFile) => patchFile.replace(/\.patch$/u, '.files');
+
+/** Ignored files are not in the patch: copy in what is new, never replace the user's own. */
+function placeOutputs(root, { decision, outputs = [], patch_file: patchFile }) {
+  if (decision !== 'accepted') return { moved: [], kept: outputs };
+  try {
+    return moveOutputs(outputsDirOf(patchFile), root, outputs);
+  } catch (error) {
+    process.stderr.write(`cospan warning: ${error.message}\n`);
+    return { moved: [], kept: outputs };
+  }
+}
+
+/** Finish a recorded decision. Every step can be repeated, so an interrupted one resumes here. */
+function finishDecision(jobId, root, isolation) {
+  const placed = placeOutputs(root, isolation);
   removeWorktree(root, isolation);
   releaseClaim(jobId, root, 'removing', { state: isolation.decision });
+  return placed;
 }
 
 /** Recover workspaces whose worker, or whose accept or reject, was killed half-way. */
@@ -292,7 +307,7 @@ export function settleAbandonedIsolation(root) {
       if (state !== 'removing') settleIsolation(job.id, root);
       else {
         const claimed = claimIsolation(job.id, root, { from: [], to: 'removing' });
-        if (claimed) finishRemoval(job.id, root, claimed);
+        if (claimed) finishDecision(job.id, root, claimed);
       }
     } catch (error) {
       process.stderr.write(`cospan warning: could not settle ${job.id}: ${error.message}\n`);
@@ -351,17 +366,6 @@ function applyPatch(job, root, patchFile) {
   );
 }
 
-/** Ignored files are not in the patch: copy in what is new, never replace the user's own. */
-function placeOutputs(root, outputsDir, outputs, decision) {
-  if (decision !== 'accepted' || !outputs.length) return { moved: [], kept: outputs };
-  try {
-    return moveOutputs(outputsDir, root, outputs);
-  } catch (error) {
-    process.stderr.write(`cospan warning: ${error.message}\n`);
-    return { moved: [], kept: outputs };
-  }
-}
-
 /**
  * Apply or drop a job's isolated changes. The patch and ignored files are saved beside the job
  * first, so a rejected change can still be recovered. Accepting edits files only: nothing is
@@ -376,11 +380,13 @@ export function resolveIsolation(job, root, decision) {
   });
   if (!isolation) die(`another command is already handling the changes of ${job.id}`);
   const patchFile = job.result_file.replace(/\.result\.md$/u, '.patch');
-  const outputsDir = job.result_file.replace(/\.result\.md$/u, '.files');
-  const outputs = isolation.outputs || [];
+  const outputsDir = outputsDirOf(patchFile);
+  let outputs = isolation.outputs || [];
   try {
     assertNothingRunsInside(isolation.path);
     assertComplete(job, isolation);
+    // Listed again: the user may have worked in the directory since the job ended.
+    outputs = [...new Set([...outputs, ...listIgnoredOutputs(isolation.path)])];
     fs.writeFileSync(patchFile, isolatedPatch(isolation));
     moveOutputs(isolation.path, outputsDir, outputs);
     if (decision === 'accepted') applyPatch(job, root, patchFile);
@@ -389,14 +395,20 @@ export function resolveIsolation(job, root, decision) {
     releaseClaim(job.id, root, 'resolving', { state: 'pending' });
     throw error;
   }
-  const decided = { state: 'removing', decision, patch_file: patchFile };
+  const decided = { state: 'removing', decision, patch_file: patchFile, outputs };
   // Recorded before the cleanup: a failed cleanup must not offer the same change again.
   releaseClaim(job.id, root, 'resolving', decided);
-  const { moved, kept } = placeOutputs(root, outputsDir, outputs, decision);
+  let placed = { moved: [], kept: outputs };
   try {
-    finishRemoval(job.id, root, { ...isolation, ...decided });
+    placed = finishDecision(job.id, root, { ...isolation, ...decided });
   } catch (error) {
     process.stderr.write(`cospan warning: could not delete ${isolation.path}: ${error.message}\n`);
   }
-  return { patchFile, files: isolation.files || [], outputs: moved, kept, outputsDir };
+  return {
+    patchFile,
+    files: isolation.files || [],
+    outputs: placed.moved,
+    kept: placed.kept,
+    outputsDir,
+  };
 }
