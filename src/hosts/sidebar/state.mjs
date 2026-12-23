@@ -9,7 +9,9 @@ import {
 } from '../../runtime/jobs/tree.mjs';
 import { readFlowGraph } from '../../runtime/flow/board-graph.mjs';
 import { diagnosticPacket, readTail } from '../../runtime/jobs/diagnostics.mjs';
+import { settleAbandonedIsolation } from '../../runtime/jobs/isolation.mjs';
 import {
+  hasUnsettledIsolation,
   liveJobStatus,
   loadState,
   pidAlive,
@@ -494,11 +496,12 @@ export function deleteBoardJob(workspaceInput, jobId, { includeFlowRepos = false
   }
   const deletedIds = [];
   for (const entry of buckets) {
+    settleAbandonedIsolation(entry.workspace_root);
     const res = updateTrajectoryState(entry.trajectory_dir, (state) => {
       const victims = (state.jobs || []).filter((j) => matchesDeletionTarget(j, targetId));
       if (!victims.length) return { running: false, removed: [] };
       if (victims.some(isJobActive)) return { running: true, removed: [] };
-      const pending = victims.find((j) => j.isolation?.state === 'pending');
+      const pending = victims.find(hasUnsettledIsolation);
       if (pending) return { pending: pending.id, removed: [] };
       const victimIds = new Set(victims.map((j) => j.id));
       state.jobs = (state.jobs || []).filter((j) => !victimIds.has(j.id));

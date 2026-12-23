@@ -24,11 +24,13 @@ function connectStatus(proxy, host) {
   return new Promise((resolve) => {
     const socket = net.connect(Number(proxy.port || 80), proxy.hostname.replace(/^\[|\]$/gu, ''));
     const finish = (value) => {
+      clearTimeout(deadline);
       socket.destroy();
       resolve(value);
     };
-    socket.setTimeout(PROBE_TIMEOUT_MS, () => finish(null));
+    const deadline = setTimeout(() => finish(null), PROBE_TIMEOUT_MS);
     socket.once('error', () => finish('unreachable'));
+    socket.once('close', () => finish('closed'));
     socket.once('connect', () =>
       socket.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n\r\n`)
     );
@@ -48,7 +50,8 @@ export async function explainProxyRefusal(targetId, env) {
   if (!proxy || !host) return null;
   const status = await connectStatus(proxy, host);
   if (status === null || status === '200' || status === '407') return null;
-  const outcome = status === 'unreachable' ? 'is not reachable' : `answered ${status}`;
+  const outcomes = { unreachable: 'is not reachable', closed: 'closed the connection' };
+  const outcome = outcomes[status] || `answered ${status}`;
   return (
     `Cause: the proxy inherited from the calling session (${proxy.host}) ${outcome} for this ` +
     'background job. Give the target its own proxy in ~/.cospan/config.json, for example ' +

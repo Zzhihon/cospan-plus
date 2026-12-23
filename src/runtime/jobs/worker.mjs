@@ -33,6 +33,7 @@ import { die, durationToMs } from './contract.mjs';
 import {
   materializeIsolation,
   planIsolation,
+  reserveJob,
   settleAbandonedIsolation,
   settleIsolation,
   writeGuardPlan,
@@ -158,23 +159,32 @@ export function launchDetachedJob(opts) {
   };
   fs.writeFileSync(paths.spec_file, JSON.stringify(spec, null, 2) + '\n');
 
-  const child = spawnDetachedWorkerProcess(id, cwd, paths.log_file);
   const record = buildInitialJobRecord({
     id,
     driverId: driver.id,
     baseMeta,
-    pid: child.pid,
+    pid: process.pid, // this process owns the job until its worker exists
     conversationId,
     continuedFrom,
     restartedFrom,
     paths,
   });
+  return startReservedJob(record, root);
+}
 
-  updateState((state) => {
-    state.jobs.push(record);
-  }, root);
-
-  return record;
+function startReservedJob(record, root) {
+  reserveJob(record, root);
+  let child;
+  try {
+    child = spawnDetachedWorkerProcess(record.id, record.cwd, record.log_file);
+  } catch (error) {
+    updateState((state) => {
+      state.jobs = state.jobs.filter((j) => j.id !== record.id);
+    }, root);
+    throw error;
+  }
+  updateJob(record.id, { pid: child.pid }, root);
+  return { ...record, pid: child.pid };
 }
 
 // Snapshots are gone once the job ends, so cite the caller's own files instead.
@@ -194,6 +204,9 @@ function appendWorkspaceDeltaReport(baseDeliverable, spec, delta, initialWarning
       `${shown.join('\n')}${hidden > 0 ? `\n- ... (${hidden} more)` : ''}\n` +
       `Review: cospan diff ${spec.id} | Apply: cospan accept ${spec.id} | ` +
       `Discard: cospan reject ${spec.id}\n` +
+      (settled.nested?.length
+        ? `Contains git repositories a patch cannot carry: ${settled.nested.join(', ')}\n`
+        : '') +
       'Applying needs the user to agree first.';
     return { deliverable, hasWarnings };
   }
@@ -202,7 +215,8 @@ function appendWorkspaceDeltaReport(baseDeliverable, spec, delta, initialWarning
     deliverable +=
       `\n\n---\n${FOOTER_WARNING_HEADER} Job ran with --readonly, ` +
       'but working-tree changes were detected during execution' +
-      `${settled?.mode === 'snapshot' ? ' (discarded with its snapshot)' : ''}:\n` +
+      `${settled?.mode === 'snapshot' ? ' (discarded with its snapshot)' : ''}` +
+      `${settled?.restored ? ' (undone)' : ''}:\n` +
       delta.map((d) => `- ${d}`).join('\n');
   } else if (!spec.readonly && !spec.raw && delta.length > 0) {
     deliverable +=
@@ -216,25 +230,7 @@ function appendWorkspaceDeltaReport(baseDeliverable, spec, delta, initialWarning
   return { deliverable, hasWarnings };
 }
 
-function finalizeCompletedWorkerJob({
-  jobId,
-  spec,
-  driver,
-  started,
-  beforePorcelain,
-  runResult,
-  channelMeta,
-  root,
-}) {
-  const delta = computePorcelainDelta(beforePorcelain, gitPorcelain(execCwd(spec)));
-  const settled = settleIsolation(jobId, root);
-  const { deliverable, hasWarnings } = appendWorkspaceDeltaReport(
-    mapSnapshotPaths((runResult.payload?.response || '').trimEnd(), spec),
-    spec,
-    delta,
-    Boolean(runResult.observationWarnings?.length),
-    settled
-  );
+function logCompletion({ spec, driver, started, runResult, channelMeta }) {
   const elapsed = ((Date.now() - started) / 1000).toFixed(1);
   const effortTag = spec.effort ? ` effort=${spec.effort}` : '';
   const permTag = spec.permissions || 'unrestricted';
@@ -246,6 +242,41 @@ function finalizeCompletedWorkerJob({
     `[cospan] target=${driver.id}${channelTag}${fbTag} model=${modelVal}${effortTag} ` +
       `permissions=${permTag} duration=${elapsed}s session=${sessionTag}\n`
   );
+}
+
+/** A workspace that cannot be settled keeps its files; the agent's answer must survive too. */
+function trySettle(jobId, root) {
+  try {
+    return { settled: settleIsolation(jobId, root), problem: null };
+  } catch (error) {
+    const problem =
+      `Could not collect the isolated changes (${error.message}). They are kept; ` +
+      `fix the cause, then run \`cospan diff ${jobId}\`.`;
+    return { settled: null, problem };
+  }
+}
+
+function finalizeCompletedWorkerJob({
+  jobId,
+  spec,
+  driver,
+  started,
+  beforePorcelain,
+  runResult,
+  channelMeta,
+  root,
+}) {
+  const delta = computePorcelainDelta(beforePorcelain, gitPorcelain(execCwd(spec)));
+  const reply = mapSnapshotPaths((runResult.payload?.response || '').trimEnd(), spec);
+  const { settled, problem } = trySettle(jobId, root);
+  const { deliverable, hasWarnings } = appendWorkspaceDeltaReport(
+    problem ? `${reply}\n\n---\n${FOOTER_WARNING_HEADER} ${problem}` : reply,
+    spec,
+    delta,
+    Boolean(problem || runResult.observationWarnings?.length),
+    settled
+  );
+  logCompletion({ spec, driver, started, runResult, channelMeta });
 
   const job = finishJob(
     jobId,
@@ -334,11 +365,13 @@ function buildChannelMeta(ch, fallbackFrom, fallbackReason) {
   };
 }
 
-function guardChannel({ guard, ch, directCmd, jobId, root }) {
+function guardChannel({ guard, ch, env, directCmd, jobId, root }) {
   if (!guard) return directCmd;
   const off =
     guard.unavailable ||
-    (guardWouldBlockLauncher(guard, ch.binary) ? 'the CLI keeps its state in this workspace' : '');
+    (guardWouldBlockLauncher(guard, ch.binary, env)
+      ? 'the CLI keeps its state in this workspace'
+      : '');
   updateJob(jobId, { write_guard: off ? `off (${off})` : 'on' }, root);
   return off ? directCmd : wrapWithWriteGuard(directCmd, guard);
 }
@@ -382,7 +415,8 @@ async function runChannelsWithFallback({
     if (Object.keys(channelMeta).length > 0) updateJob(job.id, channelMeta, root);
 
     const directCmd = buildSpawnCommand(ch.binary, [...(ch.argsPrefix || []), ...inv.args]);
-    const spawnCmd = guardChannel({ guard, ch, directCmd, jobId: job.id, root });
+    const env = buildWorkerTargetEnv(spec, config, ch.env || null);
+    const spawnCmd = guardChannel({ guard, ch, env, directCmd, jobId: job.id, root });
     const run = () =>
       runStreaming({
         driver,
@@ -391,7 +425,7 @@ async function runChannelsWithFallback({
         windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
         stdinText: inv.stdinText,
         cwd: inv.cwd || execCwd(spec),
-        env: buildWorkerTargetEnv(spec, config, ch.env || null),
+        env,
         job,
         budget: durationToMs(spec.timeout),
         signal,
@@ -497,13 +531,10 @@ export async function cmdWorker(jobId) {
         const cause = await explainProxyRefusal(spec.target, buildWorkerTargetEnv(spec, config));
         if (cause) error.message += `\n${cause}`;
       }
-      try {
-        const settled = settleIsolation(jobId, root);
-        if (settled?.state === 'pending') {
-          error.message += `\nPartial changes are kept: cospan diff ${jobId}`;
-        }
-      } catch (settleError) {
-        error.message += `\nCould not settle the isolated workspace: ${settleError.message}`;
+      const { settled, problem } = trySettle(jobId, root);
+      if (problem) error.message += `\n${problem}`;
+      if (settled?.state === 'pending') {
+        error.message += `\nPartial changes are kept: cospan diff ${jobId}`;
       }
     },
   });

@@ -25,8 +25,10 @@ function expandHomePath(rawPath) {
 
 export function normalizeChannelEntry(entry, index = 0) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-  const binary = expandHomePath(entry.binary);
-  if (!binary) return null;
+  const configured = expandHomePath(entry.binary);
+  if (!configured) return null;
+  // Jobs run in another directory, so a relative launcher path is settled here.
+  const binary = /[\\/]/u.test(configured) ? path.resolve(configured) : configured;
   const rawName = typeof entry.name === 'string' ? entry.name.trim() : '';
   const name = rawName || path.basename(binary) || `channel-${index + 1}`;
   const argsPrefix = Array.isArray(entry.argsPrefix) ? entry.argsPrefix.map((a) => String(a)) : [];
@@ -131,7 +133,7 @@ export function startupRetryDelayMs({
   hadToolActivity = false,
   aborted = false,
 }) {
-  if (!error || aborted || workspaceMutated || hadToolActivity) return null;
+  if (!error || error.producedOutput || aborted || workspaceMutated || hadToolActivity) return null;
   if (NON_RETRYABLE_REASONS.has(error.reason || '') || attempt >= STARTUP_RETRY_DELAYS_MS.length) {
     return null;
   }

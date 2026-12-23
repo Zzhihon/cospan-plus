@@ -139,12 +139,17 @@ function terminalCompletedSeq(job) {
   return 0;
 }
 
+/** Whether a job's own directory may still hold work nobody has decided on. */
+export function hasUnsettledIsolation(job) {
+  return ['active', 'pending', 'resolving'].includes(job.isolation?.state);
+}
+
 function pruneOldJobs(jobs) {
   if (!Array.isArray(jobs)) return [];
   const terminal = [];
   for (let i = 0; i < jobs.length; i++) {
     // A job whose isolated changes await a decision is the only record of that work.
-    if (jobs[i].isolation?.state === 'pending') continue;
+    if (hasUnsettledIsolation(jobs[i])) continue;
     if (liveJobStatus(jobs[i]) !== 'running') {
       terminal.push({
         job: jobs[i],

@@ -304,23 +304,27 @@ export function loadEffectiveConfig({
   return { config: merged, loadedFiles, sources, overrides };
 }
 
+function mergeEnv(env, layer, namesFor) {
+  for (const [key, value] of Object.entries(layer || {})) {
+    for (const name of namesFor(key)) {
+      if (value === null) delete env[name];
+      else if (value !== undefined) env[name] = String(value);
+    }
+  }
+}
+
+// Proxy variables exist in both cases and tools disagree on which one wins.
+const bothProxyCases = (key) =>
+  /_proxy$/iu.test(key) ? [key.toLowerCase(), key.toUpperCase()] : [key];
+
 /**
  * Environment for a target process: host env, then `defaults.<target>.env` (null unsets a
- * variable, e.g. a proxy meant only for the host), then each later layer.
+ * variable, e.g. a proxy meant only for the host), then each later layer, key for key.
  */
 export function buildTargetEnv(config, targetId, ...layers) {
   const env = { ...process.env };
-  for (const layer of [config?.defaults?.[targetId]?.env, ...layers]) {
-    if (!layer || typeof layer !== 'object') continue;
-    for (const [key, value] of Object.entries(layer)) {
-      // Proxy variables exist in both cases and tools disagree on which one wins.
-      const names = /_proxy$/iu.test(key) ? [key.toLowerCase(), key.toUpperCase()] : [key];
-      for (const name of names) {
-        if (value === null) delete env[name];
-        else if (value !== undefined) env[name] = String(value);
-      }
-    }
-  }
+  mergeEnv(env, config?.defaults?.[targetId]?.env, bothProxyCases);
+  for (const layer of layers) mergeEnv(env, layer, (key) => [key]);
   env.COSPAN_DEPTH = String(currentDelegationDepth() + 1);
   return env;
 }

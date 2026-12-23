@@ -325,6 +325,8 @@ async function executeForegroundAsk(driver, channel, inv, workspace, limits) {
     throw Object.assign(err, {
       reason: err.reason || 'target_error',
       diagnosticText: diag,
+      // Once the agent answered anything it may have acted, so the question is not repeated.
+      producedOutput: Boolean(res.stdout?.trim()),
       exitCode: 1,
     });
   }

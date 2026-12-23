@@ -4,7 +4,7 @@ import { getDriver } from '../drivers/index.mjs';
 import { extractStructuredJson } from '../flow/schema.mjs';
 import { die } from '../jobs/contract.mjs';
 import { sh, stripDeliverableFooter } from '../jobs/envelope.mjs';
-import { captureTree } from '../jobs/isolation.mjs';
+import { captureTree } from '../jobs/git-tree.mjs';
 import { readTextRetry } from '../jobs/state-lock.mjs';
 import { liveJobStatus, loadState } from '../jobs/store.mjs';
 import { launchDetachedJob } from '../jobs/worker.mjs';

@@ -8,10 +8,13 @@ const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 let probed = null;
 
 function canonical(target) {
+  const full = path.resolve(target);
   try {
-    return realpathNative(target);
+    return realpathNative(full);
   } catch {
-    return path.resolve(target);
+    // Not created yet: the OS still matches the real path of the directory it will appear in.
+    const parent = path.dirname(full);
+    return parent === full ? full : path.join(canonical(parent), path.basename(full));
   }
 }
 
@@ -45,12 +48,16 @@ export function writeGuardUnavailableReason({ denyRoots, permissions }) {
 }
 
 /**
- * Some CLIs keep their profile next to their executable. When that is inside a protected
- * directory the guard would block the CLI's own state, so this launcher has to run without it.
+ * Whether the guard would block the CLI's own state. Some keep their profile next to their
+ * executable, others in a directory named by a `*_CONFIG_DIR` or `*_HOME` variable; when that is
+ * inside a protected directory, the CLI has to run without the guard.
  */
-export function guardWouldBlockLauncher({ denyRoots }, binary) {
-  const launcher = canonical(binary);
-  return denyRoots.some((root) => contains(canonical(root), launcher));
+export function guardWouldBlockLauncher({ denyRoots }, binary, env = {}) {
+  const profiles = Object.entries(env)
+    .filter(([key, value]) => /_(?:CONFIG_DIR|HOME)$/u.test(key) && path.isAbsolute(value))
+    .map(([, value]) => value);
+  const roots = denyRoots.map(canonical);
+  return [binary, ...profiles].some((p) => roots.some((root) => contains(root, canonical(p))));
 }
 
 const quote = (p) => `"${canonical(p).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
