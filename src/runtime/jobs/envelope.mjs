@@ -85,8 +85,14 @@ export function formatDirtyContext(porcelain) {
   );
 }
 
+/** Per-project state that harness hooks write even during read-only work. */
+export const HOOK_STATE_DIRS = ['.omx', '.omc'];
+
+const isHookState = (file) => HOOK_STATE_DIRS.includes(file.split('/')[0]);
+
 /**
- * Compute working-tree changes between `before` and `after` porcelain outputs.
+ * Compute working-tree changes between `before` and `after` porcelain outputs. What harness hooks
+ * write for themselves is not a change the agent made.
  */
 export function computePorcelainDelta(before, after) {
   if (before === null || after === null) return [];
@@ -94,10 +100,11 @@ export function computePorcelainDelta(before, after) {
   const next = parsePorcelainPaths(after);
   const changed = [];
   for (const [file, status] of next) {
-    if (prev.get(file) !== status) changed.push(`${status.trim() || 'M'} ${file}`);
+    if (prev.get(file) !== status && !isHookState(file))
+      changed.push(`${status.trim() || 'M'} ${file}`);
   }
   for (const [file] of prev) {
-    if (!next.has(file)) changed.push(`reverted/cleaned ${file}`);
+    if (!next.has(file) && !isHookState(file)) changed.push(`reverted/cleaned ${file}`);
   }
   return changed;
 }

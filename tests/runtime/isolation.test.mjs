@@ -242,6 +242,8 @@ test('hook state in the working directory never counts as a change, ignored or n
     run(['send', '--to', 'claude'], { CLAUDE_BIN: bin }).job.isolation.state,
     'released'
   );
+  const readonly = run(['send', '--to', 'claude', '--readonly'], { CLAUDE_BIN: bin });
+  assert.doesNotMatch(readonly.waited.out, /cospan warning/);
   fs.appendFileSync(path.join(repo, '.gitignore'), '.omx\n');
   fs.mkdirSync(path.join(repo, '.omx'));
   assert.equal(

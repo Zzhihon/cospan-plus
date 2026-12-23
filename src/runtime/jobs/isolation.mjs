@@ -3,14 +3,13 @@ import path from 'node:path';
 import { cospanHomeDir, realpathNative, workspaceTrajectoryDir } from '../targets/config.mjs';
 import { writeGuardUnavailableReason } from '../targets/write-guard.mjs';
 import { die } from './contract.mjs';
-import { sh } from './envelope.mjs';
+import { HOOK_STATE_DIRS, sh } from './envelope.mjs';
 import {
   captureTree,
   changedFiles,
   diffStat,
   git,
   gitlinks,
-  HOOK_STATE_DIRS,
   patchBetween,
   unregisterWorktree,
 } from './git-tree.mjs';

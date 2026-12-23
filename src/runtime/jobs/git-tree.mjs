@@ -2,11 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { sh } from './envelope.mjs';
+import { HOOK_STATE_DIRS, sh } from './envelope.mjs';
 import { gitCommonDir } from './repo-family.mjs';
-
-/** Per-project state that harness hooks write even during read-only work. */
-export const HOOK_STATE_DIRS = ['.omx', '.omc'];
 
 export function git(cwd, args, { env = null } = {}) {
   const r = sh('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
