@@ -273,6 +273,7 @@ function startChildTracking(opts, ctx, rawFd, budget) {
   const hardDeadline = startedAt + Math.max(0, budget);
   update({
     target_pid: state.child.pid,
+    target_identity: procTracker.getRoot(),
     execution_started_at: new Date(startedAt).toISOString(),
     hard_deadline_at: new Date(hardDeadline).toISOString(),
   });

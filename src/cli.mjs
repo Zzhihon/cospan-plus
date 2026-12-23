@@ -1,6 +1,7 @@
 import { die, durationToMs, JOB_EXIT_CODES } from './runtime/jobs/contract.mjs';
 import { parseCliArgs, printHelp } from './cli/args.mjs';
 import { cmdConfig, cmdDoctor, cmdInstall } from './cli/admin.mjs';
+import { cmdAccept, cmdDiff, cmdReject } from './cli/acceptance.mjs';
 import { cmdAsk, cmdContinue, cmdRestart, cmdSend } from './cli/dispatch.mjs';
 import { cmdCancel, cmdObserve, cmdResult, cmdStatus, cmdWait } from './cli/lifecycle.mjs';
 import { repoRoot, workspaceStateDir } from './runtime/jobs/store.mjs';
@@ -18,6 +19,13 @@ const SUBCOMMAND_HANDLERS = {
   result: cmdResult,
   cancel: cmdCancel,
   restart: cmdRestart,
+  diff: cmdDiff,
+  accept: cmdAccept,
+  reject: cmdReject,
+  review: async (opts) => (await import('./cli/review.mjs')).cmdReview(opts),
+  overview: async (opts) => (await import('./cli/overview.mjs')).cmdOverview(opts),
+  inbox: async (opts) => (await import('./cli/inbox.mjs')).cmdInbox(opts),
+  dismiss: async (opts) => (await import('./cli/inbox.mjs')).cmdDismiss(opts),
   status: cmdStatus,
   board: async (opts) => (await import('./cli/board.mjs')).cmdBoard(opts),
   flow: async (opts) => (await import('./cli/flow.mjs')).cmdFlow(opts),

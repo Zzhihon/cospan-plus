@@ -83,6 +83,17 @@ const CANDIDATE_SPECS = {
       '/usr/local/bin/grok',
     ],
   },
+  acpx: {
+    envVar: 'ACPX_BIN',
+    binName: 'acpx',
+    phase: 1,
+    winProgramSubpath: ['acpx', 'acpx'],
+    posixFallbacks: (home) => [
+      '/opt/homebrew/bin/acpx',
+      path.join(home, '.local', 'bin', 'acpx'),
+      '/usr/local/bin/acpx',
+    ],
+  },
 };
 
 export function targetEnvVar(targetId) {

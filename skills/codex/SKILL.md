@@ -38,6 +38,9 @@ Always prefer the bundled `cospan` MCP tools over raw shell command calls—they
    - Preserve codex's `file:line` citations, observed facts vs inferences, and severity ordering verbatim.
    - Never mask a failed or incomplete delegation with a silent host-side substitute—surface the delegation failure first.
    - When `readonly: true` was used for a review, present the findings before auto-applying controversial edits if the user only asked for a review.
+   - **Isolated changes:** a writable job works in its own git worktree, so nothing changes in the workspace yet. When the report ends with `[cospan isolated changes]`, inspect them with `cospan_diff`, tell the user what changed, and only after they agree apply them with `cospan_decide` or drop them with `cospan_decide`. Never run tests or continue as if the changes were already applied.
+   - Readonly jobs read a snapshot taken at dispatch, so later edits do not reach them.
+   - For a second opinion on the current change, prefer `cospan_review` over a free-form readonly job: several models read one code snapshot and their findings come back merged.
 
 ## 2. CLI Fallback (only if `cospan` MCP server is unavailable)
 

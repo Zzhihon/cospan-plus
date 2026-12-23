@@ -7,14 +7,16 @@ function renderAgyDispatchBlock(cospanBin, platform = process.platform) {
     ? `- **Launch & collect in one command without polling ` +
       `(\`WaitMsBeforeAsync: 500\`, then end turn)**:\n` +
       `  \`\`\`bash\n` +
-      `  ${cmd} send --to codex --wait --effort low --timeout 10m --prompt '$imagegen <spec>. ` +
+      `  ${cmd} send --to codex --wait --effort low --in-place --timeout 10m ` +
+      `--prompt '$imagegen <spec>. ` +
       `Use built-in image_gen without asking for confirmation, copy the final PNG to ` +
       `"<abs-output-path>", and report the saved path.'\n` +
       `  \`\`\`\n`
     : `- **Launch & collect without polling**:\n` +
       `  \`\`\`bash\n` +
       `  # 1) Launch detached job (WaitMsBeforeAsync: 5000)\n` +
-      `  ${cmd} send --to codex --effort low --timeout 10m --prompt '$imagegen <spec>. ` +
+      `  ${cmd} send --to codex --effort low --in-place --timeout 10m ` +
+      `--prompt '$imagegen <spec>. ` +
       `Use built-in image_gen without asking for confirmation, copy the final PNG to ` +
       `"<abs-output-path>", and report the saved path.'\n\n` +
       `  # 2) Background wait immediately (WaitMsBeforeAsync: 500), then end turn\n` +
@@ -43,13 +45,15 @@ function renderMcpDispatchBlock(cospanBin) {
   const cmd = cliCommandPrefix(cospanBin);
   return (
     `## 1. Dispatch & Collection (MCP Hosts: Claude Code / DeepSeek Harness)\n\n` +
-    `- **Writable access required**: Set \`readonly: false\` (default) so Codex can copy the ` +
+    `- **Direct writable access required**: Set \`readonly: false\` (default) and ` +
+    `\`in_place: true\` so Codex can copy the ` +
     `generated PNG from \`$CODEX_HOME/generated_images/<thread_id>/\` to your destination path.\n` +
     `- **Reasoning effort**: Pass \`effort: "low"\` (or \`"medium"\` at most)—image generation ` +
     `does not benefit from \`high\`/\`xhigh\` reasoning overhead.\n` +
     `- **Dispatch via \`cospan_send\` + \`cospan_wait\`**:\n` +
     `  1. Call \`cospan_send\` with \`{ "cwd": "<workspace>", "to": "codex", ` +
-    `"readonly": false, "effort": "low", "timeout": "10m", "prompt": "$imagegen <spec>. ` +
+    `"readonly": false, "in_place": true, "effort": "low", "timeout": "10m", ` +
+    `"prompt": "$imagegen <spec>. ` +
     `Use built-in image_gen without asking for confirmation, copy the final PNG to ` +
     `\\"<abs-output-path>\\", and report the saved path." }\`.\n` +
     `  2. Call \`cospan_wait\` with \`{ "cwd": "<workspace>", "id": "<job_id>", ` +
@@ -60,7 +64,8 @@ function renderMcpDispatchBlock(cospanBin) {
     `listing invariants + new \`<abs-v2-path>\`), then \`cospan_wait\`.\n` +
     `- **CLI fallback (only if \`cospan\` MCP is unavailable)**:\n` +
     `  \`\`\`bash\n` +
-    `  ${cmd} send --to codex --effort low --timeout 10m --prompt '$imagegen <spec>...'\n` +
+    `  ${cmd} send --to codex --effort low --in-place --timeout 10m ` +
+    `--prompt '$imagegen <spec>...'\n` +
     `  ${cmd} wait <job-id> --timeout 10m\n` +
     `  \`\`\`\n\n`
   );

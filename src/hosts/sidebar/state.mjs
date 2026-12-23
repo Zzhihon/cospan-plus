@@ -9,6 +9,8 @@ import {
 } from '../../runtime/jobs/tree.mjs';
 import { readFlowGraph } from '../../runtime/flow/board-graph.mjs';
 import { diagnosticPacket, readTail } from '../../runtime/jobs/diagnostics.mjs';
+import { settleAbandonedIsolation } from '../../runtime/jobs/isolation.mjs';
+import { hasUnsettledIsolation } from '../../runtime/jobs/workspace-lease.mjs';
 import {
   liveJobStatus,
   loadState,
@@ -494,10 +496,13 @@ export function deleteBoardJob(workspaceInput, jobId, { includeFlowRepos = false
   }
   const deletedIds = [];
   for (const entry of buckets) {
+    settleAbandonedIsolation(entry.workspace_root);
     const res = updateTrajectoryState(entry.trajectory_dir, (state) => {
       const victims = (state.jobs || []).filter((j) => matchesDeletionTarget(j, targetId));
       if (!victims.length) return { running: false, removed: [] };
       if (victims.some(isJobActive)) return { running: true, removed: [] };
+      const pending = victims.find(hasUnsettledIsolation);
+      if (pending) return { pending: pending.id, removed: [] };
       const victimIds = new Set(victims.map((j) => j.id));
       state.jobs = (state.jobs || []).filter((j) => !victimIds.has(j.id));
       for (const v of victims) {
@@ -510,6 +515,13 @@ export function deleteBoardJob(workspaceInput, jobId, { includeFlowRepos = false
         targetId,
         'running',
         `Cannot delete running job "${targetId}" — stop it first.`
+      );
+    }
+    if (res.pending) {
+      return cancelFail(
+        targetId,
+        'pending',
+        `Job "${res.pending}" has changes waiting for a decision — accept or reject them first.`
       );
     }
     for (const v of res.removed) {

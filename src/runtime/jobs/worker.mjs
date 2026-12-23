@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   computePorcelainDelta,
-  FOOTER_DELTA_HEADER,
   FOOTER_WARNING_HEADER,
   gitBranch,
   gitPorcelain,
@@ -12,17 +11,31 @@ import { getDriver } from '../drivers/index.mjs';
 import { runStreaming } from './stream-worker.mjs';
 import { buildSpawnCommand, isExecutableFile } from '../targets/registry.mjs';
 import {
+  classifyFallbackReason,
   pickFirstRunnableChannel,
   resolveTargetChannels,
   shortFailureSummary,
   shouldFallbackOnFailure,
+  startupRetryDelayMs,
 } from '../targets/fallback.mjs';
+import { explainProxyRefusal } from '../targets/proxy-check.mjs';
+import { guardWouldBlockLauncher, wrapWithWriteGuard } from '../targets/write-guard.mjs';
 import {
+  assertDelegationDepth,
+  buildTargetEnv,
   loadEffectiveConfig,
   resolveEffectivePermissions,
   resolveJobModelAndEffort,
 } from '../targets/config.mjs';
 import { die, durationToMs } from './contract.mjs';
+import {
+  materializeIsolation,
+  planIsolation,
+  reserveJob,
+  settleAbandonedIsolation,
+  settleIsolation,
+  writeGuardPlan,
+} from './isolation.mjs';
 import {
   finishJob,
   makeJobId,
@@ -31,6 +44,8 @@ import {
   updateState,
   workspaceStateDir,
 } from './store.mjs';
+import { appendWorkspaceDeltaReport, mapSnapshotPaths } from './job-report.mjs';
+import { finishNestedJobs } from './nested-jobs.mjs';
 import {
   buildJobArtifactPaths,
   resolveJobAttribution,
@@ -64,6 +79,21 @@ function resolveRequiredTargetChannels(driver, config) {
   return { channels, firstChannel };
 }
 
+function planJobWorkspace(opts, { id, root, cwd, config }) {
+  settleAbandonedIsolation(root);
+  return planIsolation({
+    id,
+    root,
+    cwd,
+    readonly: Boolean(opts.readonly),
+    config,
+    disabled: Boolean(opts.disableIsolation),
+    isFlow: Boolean(opts.flowMeta || process.env.COSPAN_FLOW_ID),
+    prior: opts.conversationId ? opts.prior || {} : null,
+    tree: opts.review?.tree || null,
+  });
+}
+
 export function launchDetachedJob(opts) {
   const {
     target,
@@ -84,14 +114,17 @@ export function launchDetachedJob(opts) {
     env = null,
     flowMeta = null,
     cwd = process.cwd(),
+    review = null,
   } = opts;
   const driver = getDriver(target);
   const root = repoRoot(cwd);
   const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
+  assertDelegationDepth(config);
   const { channels, firstChannel } = resolveRequiredTargetChannels(driver, config);
   const effectivePermissions = permissions || resolveEffectivePermissions(config, driver.id);
   const resolvedCfg = resolveJobModelAndEffort({ driver, model, effort, config, prior });
   const id = makeJobId(driver.id);
+  const isolation = planJobWorkspace(opts, { id, root, cwd, config });
   const paths = buildJobArtifactPaths(path.join(workspaceStateDir(root), 'jobs'), id);
 
   const baseMeta = {
@@ -104,6 +137,8 @@ export function launchDetachedJob(opts) {
     effort_inherit: driver.id !== 'agy' && resolvedCfg.effort === null,
     timeout,
     cwd,
+    isolation,
+    ...(review ? { review } : {}),
     ...(firstChannel.name ? { channel: firstChannel.name } : {}),
     ...resolveJobAttribution(callerHost, callerSessionId, flowMeta),
   };
@@ -119,67 +154,40 @@ export function launchDetachedJob(opts) {
     restarted_from: restartedFrom,
     ...(env ? { env } : {}),
     root,
+    ...(explicitConfigPath ? { config_path: path.resolve(explicitConfigPath) } : {}),
     created_at: new Date().toISOString(),
   };
   fs.writeFileSync(paths.spec_file, JSON.stringify(spec, null, 2) + '\n');
 
-  const child = spawnDetachedWorkerProcess(id, cwd, paths.log_file);
   const record = buildInitialJobRecord({
     id,
     driverId: driver.id,
     baseMeta,
-    pid: child.pid,
+    pid: process.pid, // this process owns the job until its worker exists
     conversationId,
     continuedFrom,
     restartedFrom,
     paths,
   });
-
-  updateState((state) => {
-    state.jobs.push(record);
-  }, root);
-
-  return record;
+  return startReservedJob(record, root);
 }
 
-function appendWorkspaceDeltaReport(baseDeliverable, spec, delta, initialWarnings) {
-  let deliverable = baseDeliverable;
-  let hasWarnings = initialWarnings;
-  if (spec.readonly && delta.length > 0) {
-    hasWarnings = true;
-    deliverable +=
-      `\n\n---\n${FOOTER_WARNING_HEADER} Job ran with --readonly, ` +
-      'but working-tree changes were detected during execution:\n' +
-      delta.map((d) => `- ${d}`).join('\n');
-  } else if (!spec.readonly && !spec.raw && delta.length > 0) {
-    deliverable +=
-      `\n\n---\n${FOOTER_DELTA_HEADER}\n` +
-      delta
-        .slice(0, 50)
-        .map((d) => `- ${d}`)
-        .join('\n') +
-      (delta.length > 50 ? `\n- ... (${delta.length - 50} more)` : '');
+function startReservedJob(record, root) {
+  reserveJob(record, root);
+  let child;
+  try {
+    child = spawnDetachedWorkerProcess(record.id, record.cwd, record.log_file);
+  } catch (error) {
+    updateState((state) => {
+      state.jobs = state.jobs.filter((j) => j.id !== record.id);
+    }, root);
+    throw error;
   }
-  return { deliverable, hasWarnings };
+  updateJob(record.id, { pid: child.pid }, root);
+  return { ...record, pid: child.pid };
 }
 
-function finalizeCompletedWorkerJob({
-  jobId,
-  spec,
-  driver,
-  started,
-  beforePorcelain,
-  runResult,
-  channelMeta,
-  root,
-}) {
-  const delta = computePorcelainDelta(beforePorcelain, gitPorcelain(spec.cwd));
-  const { deliverable, hasWarnings } = appendWorkspaceDeltaReport(
-    (runResult.payload?.response || '').trimEnd(),
-    spec,
-    delta,
-    Boolean(runResult.observationWarnings?.length)
-  );
+function logCompletion({ spec, driver, started, runResult, channelMeta }) {
   const elapsed = ((Date.now() - started) / 1000).toFixed(1);
   const effortTag = spec.effort ? ` effort=${spec.effort}` : '';
   const permTag = spec.permissions || 'unrestricted';
@@ -191,6 +199,46 @@ function finalizeCompletedWorkerJob({
     `[cospan] target=${driver.id}${channelTag}${fbTag} model=${modelVal}${effortTag} ` +
       `permissions=${permTag} duration=${elapsed}s session=${sessionTag}\n`
   );
+}
+
+/** A workspace that cannot be settled keeps its files; the agent's answer must survive too. */
+async function trySettle({ jobId, root, spec, started, signal }) {
+  try {
+    if (spec.isolation?.path) {
+      const deadline = started + durationToMs(spec.timeout);
+      await finishNestedJobs(spec.isolation.path, { deadline, signal });
+    }
+    return { settled: settleIsolation(jobId, root), problem: null };
+  } catch (error) {
+    const problem =
+      `Could not collect the isolated changes (${error.message}). They are kept; ` +
+      `fix the cause, then run \`cospan diff ${jobId}\`.`;
+    return { settled: null, problem };
+  }
+}
+
+async function finalizeCompletedWorkerJob({
+  signal,
+  jobId,
+  spec,
+  driver,
+  started,
+  beforePorcelain,
+  runResult,
+  channelMeta,
+  root,
+}) {
+  const delta = computePorcelainDelta(beforePorcelain, gitPorcelain(execCwd(spec)));
+  const reply = mapSnapshotPaths((runResult.payload?.response || '').trimEnd(), spec);
+  const { settled, problem } = await trySettle({ jobId, root, spec, started, signal });
+  const { deliverable, hasWarnings } = appendWorkspaceDeltaReport(
+    problem ? `${reply}\n\n---\n${FOOTER_WARNING_HEADER} ${problem}` : reply,
+    spec,
+    delta,
+    Boolean(problem || runResult.observationWarnings?.length),
+    settled
+  );
+  logCompletion({ spec, driver, started, runResult, channelMeta });
 
   const job = finishJob(
     jobId,
@@ -223,12 +271,42 @@ function rememberWorkerSession(jobId, driverId, convId, root) {
   }, root);
 }
 
-function buildWorkerTargetEnv(spec, channelEnv = null) {
+function buildWorkerTargetEnv(spec, config, channelEnv = null) {
   const flowEnv = spec.flow_id
     ? { COSPAN_FLOW_ID: spec.flow_id, COSPAN_PARENT_JOB_ID: spec.id }
     : null;
-  if (!flowEnv && !spec.env && !channelEnv) return process.env;
-  return { ...process.env, ...channelEnv, ...flowEnv, ...spec.env };
+  return buildTargetEnv(config, spec.target, channelEnv, flowEnv, spec.env);
+}
+
+function execCwd(spec) {
+  return spec.isolation?.exec_cwd || spec.cwd;
+}
+
+/** Run one channel, retrying short-lived connection failures that happen before any work. */
+async function runChannelWithRetries({ ch, spec, signal, job, root, beforePorcelain, run }) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      const workspaceMutated =
+        computePorcelainDelta(beforePorcelain, gitPorcelain(execCwd(spec))).length > 0;
+      const delay = startupRetryDelayMs({
+        error,
+        attempt,
+        workspaceMutated,
+        hadToolActivity: Boolean(error.hadToolActivity),
+        aborted: signal.aborted,
+      });
+      if (delay === null) throw Object.assign(error, { workspaceMutated });
+      process.stderr.write(
+        `[cospan] channel=${channelLabel(ch)} failed to start (${shortFailureSummary(error)}); ` +
+          `retry ${attempt + 1} in ${delay}ms\n`
+      );
+      updateJob(job.id, { startup_retries: attempt + 1 }, root);
+      await new Promise((r) => setTimeout(r, delay));
+      if (signal.aborted) throw error;
+    }
+  }
 }
 
 function channelLabel(ch) {
@@ -249,6 +327,22 @@ function buildChannelMeta(ch, fallbackFrom, fallbackReason) {
   };
 }
 
+function guardChannel({ guard, spec, ch, env, directCmd, jobId, root }) {
+  if (!guard) return directCmd;
+  const off =
+    guard.unavailable ||
+    (guardWouldBlockLauncher(guard, {
+      target: spec.target,
+      binary: ch.binary,
+      env,
+      cwd: execCwd(spec),
+    })
+      ? 'the CLI keeps its state in this workspace'
+      : '');
+  updateJob(jobId, { write_guard: off ? `off (${off})` : 'on' }, root);
+  return off ? directCmd : wrapWithWriteGuard(directCmd, guard);
+}
+
 async function runChannelsWithFallback({
   channels,
   driver,
@@ -259,6 +353,8 @@ async function runChannelsWithFallback({
   signal,
   root,
   rememberSession,
+  config,
+  guard,
 }) {
   let fallbackFrom = null;
   let fallbackReason = null;
@@ -285,29 +381,31 @@ async function runChannelsWithFallback({
     const channelMeta = buildChannelMeta(ch, fallbackFrom, fallbackReason);
     if (Object.keys(channelMeta).length > 0) updateJob(job.id, channelMeta, root);
 
-    const spawnCmd = buildSpawnCommand(ch.binary, [...(ch.argsPrefix || []), ...inv.args]);
-    try {
-      const runResult = await runStreaming({
+    const directCmd = buildSpawnCommand(ch.binary, [...(ch.argsPrefix || []), ...inv.args]);
+    const env = buildWorkerTargetEnv(spec, config, ch.env || null);
+    const spawnCmd = guardChannel({ guard, spec, ch, env, directCmd, jobId: job.id, root });
+    const run = () =>
+      runStreaming({
         driver,
         binary: spawnCmd.cmd,
         args: spawnCmd.args,
         windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
         stdinText: inv.stdinText,
-        cwd: inv.cwd || spec.cwd,
-        env: buildWorkerTargetEnv(spec, ch.env || null),
+        cwd: inv.cwd || execCwd(spec),
+        env,
         job,
         budget: durationToMs(spec.timeout),
         signal,
         update: (fields) => updateJob(job.id, fields, root),
         conversation: rememberSession,
       });
-      return { runResult, channelMeta };
+    try {
+      const retry = { ch, spec, signal, job, root, beforePorcelain, run };
+      return { runResult: await runChannelWithRetries(retry), channelMeta };
     } catch (error) {
-      const workspaceMutated =
-        computePorcelainDelta(beforePorcelain, gitPorcelain(spec.cwd)).length > 0;
       const decision = shouldFallbackOnFailure({
         error,
-        workspaceMutated,
+        workspaceMutated: Boolean(error.workspaceMutated),
         hadToolActivity: Boolean(error.hadToolActivity),
         aborted: signal.aborted,
         hasNextChannel: hasNext,
@@ -331,11 +429,20 @@ export async function cmdWorker(jobId) {
   await runWorkerLifecycle(jobId, {
     async run({ job, spec, root, signal }) {
       const driver = getDriver(spec.target);
-      const beforePorcelain = gitPorcelain(spec.cwd);
+      const { config } = loadEffectiveConfig({
+        workspaceRoot: root,
+        explicitConfigPath: spec.config_path || null,
+      });
+      materializeIsolation(root, spec.isolation);
+      const guard = writeGuardPlan({ root, ...spec });
+      const cwd = execCwd(spec);
+      const beforePorcelain = gitPorcelain(cwd);
       const wrappedPrompt = wrapPrompt({
         prompt: spec.prompt,
-        cwd: spec.cwd,
-        branch: gitBranch(spec.cwd),
+        cwd,
+        branch: gitBranch(cwd),
+        isolation: spec.isolation,
+        originRoot: root,
         readonly: spec.readonly,
         preExistingPorcelain: beforePorcelain,
         isContinuation: Boolean(spec.conversation_id),
@@ -347,7 +454,7 @@ export async function cmdWorker(jobId) {
         model: spec.model,
         effort: spec.effort,
         timeout: spec.timeout,
-        workspace: spec.root,
+        workspace: spec.isolation?.path || spec.root,
         readonly: spec.readonly,
         permissions: spec.permissions || 'unrestricted',
         conversationId: spec.conversation_id,
@@ -363,6 +470,8 @@ export async function cmdWorker(jobId) {
         signal,
         root,
         rememberSession,
+        config,
+        guard,
       });
       if (runResult.payload?.conversation_id) rememberSession(runResult.payload.conversation_id);
       if (signal.aborted) {
@@ -371,7 +480,8 @@ export async function cmdWorker(jobId) {
           native: runResult.native,
         });
       }
-      finalizeCompletedWorkerJob({
+      await finalizeCompletedWorkerJob({
+        signal,
         jobId,
         spec,
         driver,
@@ -381,6 +491,19 @@ export async function cmdWorker(jobId) {
         channelMeta,
         root,
       });
+    },
+    // Before the failure is recorded, so nobody sees a finished job with an unsettled workspace.
+    onError: async ({ error, spec, root, signal }) => {
+      if (classifyFallbackReason(error) === 'network_or_proxy_error') {
+        const { config } = loadEffectiveConfig({ workspaceRoot: root });
+        const cause = await explainProxyRefusal(spec.target, buildWorkerTargetEnv(spec, config));
+        if (cause) error.message += `\n${cause}`;
+      }
+      const { settled, problem } = await trySettle({ jobId, root, spec, started, signal });
+      if (problem) error.message += `\n${problem}`;
+      if (settled?.state === 'pending') {
+        error.message += `\nPartial changes are kept: cospan diff ${jobId}`;
+      }
     },
   });
 }

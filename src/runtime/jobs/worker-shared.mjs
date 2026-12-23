@@ -40,14 +40,20 @@ function setIfTruthy(obj, key, value) {
   if (value) obj[key] = value;
 }
 
+// The host agent that ran cospan, from the session variable each harness exports.
+function detectCaller() {
+  const env = process.env;
+  if (env.ANTIGRAVITY_CONVERSATION_ID) return ['agy', env.ANTIGRAVITY_CONVERSATION_ID];
+  if (env.CODEX_THREAD_ID) return ['codex', env.CODEX_THREAD_ID];
+  if (env.CLAUDE_CODE_SESSION_ID) return ['claude', env.CLAUDE_CODE_SESSION_ID];
+  return [null, null];
+}
+
 export function resolveJobAttribution(callerHost, callerSessionId, flowMeta = null) {
+  const [detectedHost, detectedSession] = detectCaller();
   const attr = {
-    caller_host: callerHost || process.env.COSPAN_CALLER_HOST || null,
-    caller_session_id:
-      callerSessionId ||
-      process.env.COSPAN_CALLER_SESSION_ID ||
-      process.env.ANTIGRAVITY_CONVERSATION_ID ||
-      null,
+    caller_host: callerHost || process.env.COSPAN_CALLER_HOST || detectedHost,
+    caller_session_id: callerSessionId || process.env.COSPAN_CALLER_SESSION_ID || detectedSession,
   };
   setIfTruthy(attr, 'flow_id', flowMeta?.flowId || process.env.COSPAN_FLOW_ID);
   setIfTruthy(attr, 'parent_job_id', flowMeta?.parentJobId || process.env.COSPAN_PARENT_JOB_ID);
@@ -186,7 +192,7 @@ export async function runWorkerLifecycle(
     }
     await run({ job, spec, root, signal: cancelGuard.controller.signal });
   } catch (error) {
-    if (onError) await onError({ error, job, spec, root });
+    if (onError) await onError({ error, job, spec, root, signal: cancelGuard.controller.signal });
     recordWorkerFailure(jobId, error, root);
   } finally {
     if (onFinally) await onFinally({ job, spec, root });

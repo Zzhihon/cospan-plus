@@ -4,9 +4,10 @@ const MAX_DIRTY_STATUS_LINES = 100;
 const MAX_DIRTY_STATUS_BYTES = 16 * 1024;
 export const FOOTER_WARNING_HEADER = '[cospan warning]';
 export const FOOTER_DELTA_HEADER = '[cospan workspace delta]';
+export const FOOTER_ISOLATED_HEADER = '[cospan isolated changes]';
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 const DELIVERABLE_FOOTER_RE = new RegExp(
-  `\\n\\n---\\n(?:${escapeRegex(FOOTER_DELTA_HEADER)}|` +
+  `\\n\\n---\\n(?:${escapeRegex(FOOTER_DELTA_HEADER)}|${escapeRegex(FOOTER_ISOLATED_HEADER)}|` +
     `${escapeRegex(FOOTER_WARNING_HEADER)})[\\s\\S]*$`,
   'u'
 );
@@ -101,6 +102,15 @@ export function computePorcelainDelta(before, after) {
   return changed;
 }
 
+function formatIsolationNote(isolation, originRoot) {
+  if (!isolation?.path) return '';
+  return (
+    `This workspace is an isolated copy of ${originRoot}. Paths below that directory in the ` +
+    `task mean the same relative path below ${isolation.path}. Files git ignores exist only in ` +
+    'the original, which is read-only.'
+  );
+}
+
 /**
  * Minimal persona-free protocol envelope (~15 lines).
  * Bypassed completely when `raw` is true (e.g., upper frameworks like HOPF).
@@ -113,14 +123,17 @@ export function wrapPrompt({
   preExistingPorcelain,
   isContinuation = false,
   raw = false,
+  isolation = null,
+  originRoot = null,
 }) {
   if (raw) return prompt;
+  const isolationNote = formatIsolationNote(isolation, originRoot);
   if (isContinuation) {
     const modeNote = readonly
       ? '[cospan follow-up | mode: readonly — do not create, edit, or delete files]'
       : '[cospan follow-up | mode: writable — ' +
         'never run git commit/push/reset/checkout unless explicitly asked]';
-    return `${modeNote}\n\n${prompt}`;
+    return [modeNote, isolationNote, prompt].filter(Boolean).join('\n\n');
   }
 
   const lines = [
@@ -136,6 +149,7 @@ export function wrapPrompt({
     '- Begin your final response with `Status: DONE`, `Status: DONE_WITH_CONCERNS`, ' +
       'or `Status: BLOCKED` followed by a concise, concrete report.',
   ];
+  if (isolationNote) lines.push(`- ${isolationNote}`);
   const dirtyBlock = !readonly ? formatDirtyContext(preExistingPorcelain) : '';
   if (dirtyBlock) lines.push(`- ${dirtyBlock}`);
 

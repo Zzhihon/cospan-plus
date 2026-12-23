@@ -9,11 +9,14 @@ export const TARGET_MODEL_SHORTCUTS = {
   claude: ['sonnet', 'opus', 'haiku', 'fable'],
   dsh: ['flash', 'pro', 'v4.1-flash', 'v4-pro'],
   grok: ['build', 'fast'],
+  acpx: [],
 };
 
 export const BUILTIN_CONFIG = {
   permissions: 'unrestricted',
   updateCheck: true,
+  isolation: true,
+  maxDepth: 2,
   channels: {},
   defaults: {
     agy: {
@@ -205,6 +208,16 @@ function mergeConfigLayer(base, layer, { filePath, scope, overrides }) {
     overrides.updateCheck = { value: layer.updateCheck, source: filePath, scope };
     keys.push('updateCheck');
   }
+  if (typeof layer.isolation === 'boolean') {
+    out.isolation = layer.isolation;
+    overrides.isolation = { value: layer.isolation, source: filePath, scope };
+    keys.push('isolation');
+  }
+  if (Number.isInteger(layer.maxDepth) && layer.maxDepth >= 1) {
+    out.maxDepth = layer.maxDepth;
+    overrides.maxDepth = { value: layer.maxDepth, source: filePath, scope };
+    keys.push('maxDepth');
+  }
   mergeChannelsWithProvenance({
     targetChannels: out.channels,
     incomingChannels: layer.channels,
@@ -289,6 +302,48 @@ export function loadEffectiveConfig({
   }
 
   return { config: merged, loadedFiles, sources, overrides };
+}
+
+// Proxy variables exist in both cases and tools disagree on which one wins, so a layer that names
+// one case sets both. A layer that names both keeps its exact values.
+function proxyAwareNames(key, layer) {
+  if (!/_proxy$/iu.test(key)) return [key];
+  const names = [key.toLowerCase(), key.toUpperCase()];
+  return names.every((name) => name in layer) ? [key] : names;
+}
+
+function mergeEnv(env, layer) {
+  for (const [key, value] of Object.entries(layer || {})) {
+    for (const name of proxyAwareNames(key, layer)) {
+      if (value === null) delete env[name];
+      else if (value !== undefined) env[name] = String(value);
+    }
+  }
+}
+
+/**
+ * Environment for a target process: host env, then `defaults.<target>.env` (null unsets a
+ * variable, e.g. a proxy meant only for the host), then each later layer.
+ */
+export function buildTargetEnv(config, targetId, ...layers) {
+  const env = { ...process.env };
+  for (const layer of [config?.defaults?.[targetId]?.env, ...layers]) mergeEnv(env, layer);
+  env.COSPAN_DEPTH = String(currentDelegationDepth() + 1);
+  return env;
+}
+
+export function currentDelegationDepth() {
+  const depth = Number.parseInt(process.env.COSPAN_DEPTH || '0', 10);
+  return Number.isInteger(depth) && depth > 0 ? depth : 0;
+}
+
+export function assertDelegationDepth(config) {
+  const limit = config?.maxDepth ?? BUILTIN_CONFIG.maxDepth;
+  if (currentDelegationDepth() < limit) return;
+  throw new Error(
+    `delegation depth limit reached (${limit}): this agent was itself started by cospan, ` +
+      'so finish the task directly (raise `maxDepth` in config.json to allow deeper nesting)'
+  );
 }
 
 export function resolveEffectivePermissions(

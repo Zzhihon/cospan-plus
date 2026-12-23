@@ -7,6 +7,20 @@ import { buildSpawnCommand } from '../targets/registry.mjs';
  * Detects upstream CLI breaking flag changes immediately without accounts or API calls.
  */
 export const CLI_CONTRACT_SPECS = {
+  acpx: [
+    {
+      args: ['--help'],
+      requiredFlags: [
+        '--cwd',
+        '--format',
+        '--model',
+        '--approve-reads',
+        '--approve-all',
+        '--non-interactive-permissions',
+      ],
+    },
+    { args: ['exec', '--help'], requiredFlags: ['--file'] },
+  ],
   agy: [
     {
       args: ['--help'],

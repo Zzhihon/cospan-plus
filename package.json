@@ -58,6 +58,7 @@
     "web/",
     "skills/",
     "dsh/",
+    "orca/",
     ".antigravity-plugin/",
     ".claude-plugin/",
     ".codex-plugin/",

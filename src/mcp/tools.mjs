@@ -1,8 +1,9 @@
 import { formatTextOutcome, runCliAsync, validateToolCwd } from './exec.mjs';
+import { REVIEW_MCP_TOOLS, REVIEW_TOOL_ARGS } from './review-tools.mjs';
 import { FLOW_MCP_TOOL, runFlowMcpTool } from './flow-tool.mjs';
 
 // Standalone copy (installer.mjs copies src/mcp/ verbatim into Codex plugins); revisit if bundled.
-const TARGET_ENUM = ['agy', 'codex', 'claude', 'dsh', 'grok'];
+const TARGET_ENUM = ['agy', 'codex', 'claude', 'dsh', 'grok', 'acpx'];
 const EFFORT_ENUM = ['low', 'medium', 'high', 'xhigh', 'max'];
 const CWD_PROP = {
   type: 'string',
@@ -22,7 +23,9 @@ export const TOOLS = [
     name: 'cospan_send',
     description:
       'Launch an asynchronous background delegation job to an external headless harness ' +
-      '(`agy`, `codex`, `claude`, `dsh`, or `grok`). Returns immediately with `job_id`; ' +
+      '(`agy`, `codex`, `claude`, `dsh`, `grok`, or any ACP agent via `acpx` with ' +
+      '`model: "<agent>"`). Writable jobs run in their own git worktree: their changes reach ' +
+      'the workspace only through `cospan_decide`. Returns immediately with `job_id`; ' +
       'call `cospan_wait` next to collect its output.',
     inputSchema: {
       type: 'object',
@@ -35,6 +38,12 @@ export const TOOLS = [
           description:
             'Set true for read-only inspection/review/research; ' +
             'false (default) allows workspace edits.',
+        },
+        in_place: {
+          type: 'boolean',
+          description:
+            'Set true to work directly in the workspace instead of an isolated copy, e.g. when ' +
+            'the job must write to a given absolute path or needs ignored files.',
         },
         restricted: {
           type: 'boolean',
@@ -195,6 +204,7 @@ export const TOOLS = [
     },
   },
   FLOW_MCP_TOOL,
+  ...REVIEW_MCP_TOOLS,
 ];
 
 const EXIT_STATUS_LABELS = {
@@ -234,6 +244,7 @@ const TOOL_HANDLERS = {
   async cospan_send(cospanBin, args, cwd, env) {
     const cliArgs = ['send', '--to', String(args.to || ''), '--stdin', '--json'];
     if (args.readonly) cliArgs.push('--readonly');
+    if (args.in_place) cliArgs.push('--in-place');
     if (args.raw) cliArgs.push('--raw');
     appendCommonExecFlags(cliArgs, args);
     const res = await runCliAsync(cospanBin, cliArgs, {
@@ -311,6 +322,16 @@ const TOOL_HANDLERS = {
     });
     return formatTextOutcome(res, res.exitCode !== 0);
   },
+
+  ...Object.fromEntries(
+    Object.entries(REVIEW_TOOL_ARGS).map(([name, toCliArgs]) => [
+      name,
+      async (cospanBin, args, cwd, env) => {
+        const res = await runCliAsync(cospanBin, toCliArgs(args), { cwd, env });
+        return formatTextOutcome(res, res.exitCode !== 0 && res.exitCode !== 2);
+      },
+    ])
+  ),
 
   async cospan_flow(cospanBin, args, cwd, env) {
     return runFlowMcpTool(runCliAsync, formatTextOutcome, cospanBin, args, cwd, env);

@@ -1,0 +1,66 @@
+{
+  "manifestVersion": 2,
+  "id": "cospan",
+  "name": "Cospan",
+  "version": "0.2.0",
+  "description": "Where every project stands, and what your agents handed to other agents: changes to accept, findings to decide, runs that failed.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "inbox",
+        "title": "总览",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "inbox",
+        "text": "总览",
+        "icon": "layers"
+      }
+    ],
+    "settings": [
+      {
+        "key": "statusUrl",
+        "title": "项目看板地址（kg serve；留空则只用 Orca 的状态）",
+        "type": "string",
+        "default": "http://127.0.0.1:8765"
+      },
+      {
+        "key": "reviewers",
+        "title": "复核模型",
+        "type": "string",
+        "default": "codex,claude"
+      },
+      {
+        "key": "cospanPath",
+        "title": "cospan.mjs 路径（留空则自动查找）",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "nodePath",
+        "title": "Node.js 路径（留空则自动查找）",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

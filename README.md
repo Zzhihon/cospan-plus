@@ -87,6 +87,37 @@ Installing on **Antigravity (`agy`)** or **DeepSeek Harness (`dsh`)** adds the u
 
 </details>
 
+## Trusted Second Opinion
+
+`cospan review` asks other models to check a change and keeps the answer tied to the code they saw:
+
+```bash
+cospan review --by codex/sol,claude/opus --author claude --wait
+cospan review accept <review-id> A1 B2    # this finding was right
+cospan review reject <review-id> A3       # this one was not
+cospan review stats                       # how often each reviewer was right, per author
+```
+
+- **One pinned snapshot.** Every reviewer reads the same code, uncommitted work included, even while you keep editing. Findings in files you changed since are marked.
+- **Agreement is visible.** Each finding says whether another reviewer flagged the same place or only one did.
+- **Your own track record.** Cross-model review helps some pairings and hurts others, so Cospan counts which reviewer's findings you accept for which author's code.
+
+`cospan inbox` lists what waits for you across all workspaces, and `cospan overview [<project>]` says where every project stands: which sessions wait for an answer, which agents are working, and what is left uncommitted. It reads Orca's live state and, with `--status-url`, a `kg serve` project board; projects missing from that board show their state only, never conversation text. The [Orca](https://github.com/stablyai/orca) plugin in [`orca/`](orca/) shows both in the sidebar and the status bar: `orca plugin dev load <cospan-repo>/orca`.
+
+## Isolation
+
+| Job                | Where it runs                                   | What reaches your workspace                                                                                                                                                   |
+| :----------------- | :---------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--readonly`       | A throwaway snapshot taken at dispatch          | Nothing                                                                                                                                                                       |
+| Writable (default) | Its own git worktree, uncommitted work included | Nothing until `cospan accept <id>`; it edits files without staging or committing, and never replaces a file git ignores. `cospan reject <id>` keeps the patch and those files |
+| `--in-place`       | Your workspace                                  | Everything, immediately                                                                                                                                                       |
+
+On macOS the operating system also denies writes to the original workspace, shell commands included. Other systems have the separate directory but no such guard yet. Jobs run in place when the repository has no commit or has submodules; writable flow steps share the flow's workspace. Set `"isolation": false` in `config.json` to turn it off.
+
+Agents started by Cospan may start others up to `maxDepth` levels (default 2). A background job inherits the calling session's proxy; if that proxy only serves the session itself, give the target its own: `{"defaults": {"agy": {"env": {"HTTPS_PROXY": "http://127.0.0.1:7897"}}}}` (`null` removes a variable).
+
+Any other [ACP](https://agentclientprotocol.com) agent runs through [`acpx`](https://github.com/openclaw/acpx) as a one-shot job: `cospan send --to acpx --model opencode --prompt "..."`.
+
 <a id="cospan-flow"></a>
 
 ## <img src="assets/icons/cospan-flow.svg" width="22" height="22" alt=""> cospan-flow

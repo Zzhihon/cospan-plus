@@ -8,8 +8,14 @@ import {
   resolveTargetChannels,
   shortFailureSummary,
   shouldFallbackOnFailure,
+  startupRetryDelayMs,
 } from '../runtime/targets/fallback.mjs';
-import { loadEffectiveConfig, resolveEffectivePermissions } from '../runtime/targets/config.mjs';
+import {
+  assertDelegationDepth,
+  buildTargetEnv,
+  loadEffectiveConfig,
+  resolveEffectivePermissions,
+} from '../runtime/targets/config.mjs';
 import { DEFAULT_ASK_TIMEOUT, die, durationToMs } from '../runtime/jobs/contract.mjs';
 import {
   pickExplicitPermission,
@@ -50,7 +56,7 @@ function maybeEmitUpdateNotice(config) {
 }
 
 export async function cmdSend(opts) {
-  if (!opts.to) die('`send` requires `--to <agy|codex|claude|dsh|grok>`');
+  if (!opts.to) die('`send` requires `--to <agy|codex|claude|dsh|grok|acpx>`');
   validatePermissionsFlags(opts);
   validateWaitFlags(opts);
   const prompt = readTaskPrompt(opts);
@@ -73,13 +79,15 @@ export async function cmdSend(opts) {
     effort: opts.effort,
     timeout,
     cwd: process.cwd(),
+    disableIsolation: Boolean(opts.inPlace),
   });
 
   const access = record.readonly ? 'readonly' : 'writable';
   const channelNote = record.channel ? `, channel=${record.channel}` : '';
   const summary =
-    `target=${record.target}${channelNote}, access=${access}, permissions=${record.permissions}, ` +
-    `model=${record.model || 'default'}` +
+    `target=${record.target}${channelNote}, access=${access}, ` +
+    `workspace=${record.isolation.mode}, ` +
+    `permissions=${record.permissions}, model=${record.model || 'default'}` +
     (record.effort ? `, effort=${record.effort}` : '');
 
   if (opts.wait) {
@@ -94,6 +102,7 @@ export async function cmdSend(opts) {
         status: record.status,
         readonly: record.readonly,
         permissions: record.permissions,
+        workspace_mode: record.isolation.mode,
         model: record.model,
         effort: record.effort,
         ...(record.channel ? { channel: record.channel } : {}),
@@ -285,9 +294,10 @@ function runForegroundChild(
   });
 }
 
-async function executeForegroundAsk(driver, channel, inv, workspace, timeout, timeoutMs) {
+async function executeForegroundAsk(driver, channel, inv, workspace, limits) {
+  const { config, timeout, timeoutMs } = limits;
   const spawnCmd = buildSpawnCommand(channel.binary, [...(channel.argsPrefix || []), ...inv.args]);
-  const env = channel.env ? { ...process.env, ...channel.env } : process.env;
+  const env = buildTargetEnv(config, driver.id, channel.env);
   const res = await runForegroundChild(spawnCmd, {
     cwd: inv.cwd || workspace,
     env,
@@ -315,6 +325,8 @@ async function executeForegroundAsk(driver, channel, inv, workspace, timeout, ti
     throw Object.assign(err, {
       reason: err.reason || 'target_error',
       diagnosticText: diag,
+      // Once the agent answered anything it may have acted, so the question is not repeated.
+      producedOutput: Boolean(res.stdout?.trim()),
       exitCode: 1,
     });
   }
@@ -334,7 +346,22 @@ function askChannelLabel(ch) {
   return ch.name || path.basename(ch.binary);
 }
 
-async function runAskAcrossChannels({ driver, channels, inv, workspace, timeout, timeoutMs }) {
+async function askWithRetries(driver, ch, inv, workspace, limits) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await executeForegroundAsk(driver, ch, inv, workspace, limits);
+    } catch (error) {
+      const delay = startupRetryDelayMs({ error, attempt });
+      if (delay === null) throw error;
+      process.stderr.write(
+        `[cospan] ask failed to start (${shortFailureSummary(error)}); retrying in ${delay}ms\n`
+      );
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+}
+
+async function runAskAcrossChannels({ driver, channels, inv, workspace, limits }) {
   let fallbackFrom = null;
   for (let i = 0; i < channels.length; i += 1) {
     const ch = channels[i];
@@ -350,7 +377,7 @@ async function runAskAcrossChannels({ driver, channels, inv, workspace, timeout,
       continue;
     }
     try {
-      const parsed = await executeForegroundAsk(driver, ch, inv, workspace, timeout, timeoutMs);
+      const parsed = await askWithRetries(driver, ch, inv, workspace, limits);
       return { parsed, channel: ch.name || null, fallbackFrom };
     } catch (err) {
       const decision = shouldFallbackOnFailure({
@@ -372,7 +399,7 @@ async function runAskAcrossChannels({ driver, channels, inv, workspace, timeout,
 }
 
 export async function cmdAsk(opts) {
-  if (!opts.to) die('`ask` requires `--to <agy|codex|claude|dsh|grok>`');
+  if (!opts.to) die('`ask` requires `--to <agy|codex|claude|dsh|grok|acpx>`');
   validatePermissionsFlags(opts);
   const driver = getDriver(opts.to);
   const workspace = repoRoot(process.cwd());
@@ -380,6 +407,7 @@ export async function cmdAsk(opts) {
     workspaceRoot: workspace,
     explicitConfigPath: opts.config,
   });
+  assertDelegationDepth(config);
   const channels = resolveTargetChannels(driver.id, config);
   if (!pickFirstRunnableChannel(channels)) {
     const hint = driver.installHint || '';
@@ -417,8 +445,7 @@ export async function cmdAsk(opts) {
     channels,
     inv,
     workspace,
-    timeout,
-    timeoutMs,
+    limits: { config, timeout, timeoutMs },
   });
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   maybeEmitUpdateNotice(config);
@@ -569,6 +596,7 @@ export async function cmdRestart(opts) {
     timeout,
     restartedFrom: prev.id,
     cwd: targetCwd,
+    disableIsolation: Boolean(opts.inPlace) || spec.isolation?.reason === 'requested',
   });
   if (opts.wait) {
     return waitForLaunchedJob(record, {
